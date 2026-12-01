@@ -17,7 +17,7 @@ All life log entries are stored in a single Google sheets spreadsheet called "Li
 
 ### Web App
 
-The web app should be coded in cljs using replicant as the data model, like https://github.com/kovasap/yatg.  
+The web app should be coded in cljs using replicant as the data model, like https://github.com/kovasap/yatg.  It should be a pure static website with no backend (it should talk directly to the google sheet to get data).
 
 It should show a single vertical scrolling feed like the Google calendar "schedule" feature with life log entries being laid out across all time.  The current day should be shown in the center.  
 
