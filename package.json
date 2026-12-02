@@ -1,0 +1,16 @@
+{
+  "name": "lifestream",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A view onto life events — static ClojureScript + Replicant web app backed by Google Sheets",
+  "scripts": {
+    "dev": "shadow-cljs watch app",
+    "build": "shadow-cljs release app",
+    "test:cljs": "shadow-cljs compile test && node target/test.js",
+    "test:clj": "clojure -M:test",
+    "test": "npm run test:clj && npm run test:cljs"
+  },
+  "devDependencies": {
+    "shadow-cljs": "^3.5.15"
+  }
+}

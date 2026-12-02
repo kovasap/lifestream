@@ -26,3 +26,45 @@ Clicking on an entry should allow you to edit or delete it.  It should get bigge
 Tasks should have a checkbox on them that lets you easily mark them as completed.
 
 There should be a toggle on the screen to let you hide completed tasks.
+
+## Running the Web App
+
+### Prerequisites
+
+- Node.js & npm
+- Java & Clojure CLI (`clojure`)
+
+### Development
+
+```bash
+npm install
+npm run dev
+```
+
+Then open [http://localhost:8080](http://localhost:8080).
+
+### Production Static Build
+
+```bash
+npm run build
+```
+
+This outputs a pure static site in `public/` (`index.html`, `config.js`, `css/styles.css`, and `js/main.js`) that can be hosted on any static file host (GitHub Pages, Netlify, Cloudflare Pages, S3, etc.).
+
+### Google Sheets Setup
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Google Sheets API** and **Google Drive API**.
+2. Under **Google Auth Platform → Audience** (OAuth consent screen), add your Google account as a **Test user** while the app is in Testing mode (or publish the app — Lifestream requests only the non-sensitive `https://www.googleapis.com/auth/drive.file` scope, which restricts access strictly to the `"Lifestream"` spreadsheet created by this app).
+3. Under **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** of type **Web application**.
+4. Add your app's origin (e.g., `http://localhost:8080` for local dev, or your deployed HTTPS origin) to **Authorized JavaScript origins**.
+5. Paste the Client ID into the sign-in screen (saved in `localStorage`) or pre-fill it in `public/config.js`.
+6. Sign in with Google — Lifestream will look for a Google Sheet named `"Lifestream"` created by the app and load it, or create one automatically if it does not exist.
+
+You can also click **Try Demo Mode** on the sign-in screen to explore the app immediately with local browser storage.
+
+### Tests
+
+```bash
+npm test
+```
+

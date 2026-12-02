@@ -1,0 +1,102 @@
+(ns lifestream.actions-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [lifestream.actions :as actions]
+            [lifestream.model :as model]))
+
+(defn- base-state []
+  (assoc (actions/initial-state {:today "2026-12-01"})
+         :storage-mode :demo
+         :auth-status :ready
+         :entries [(model/make-entry {:id "ev1" :type :event :date "2026-12-01" :time "10:00" :text "Standup"})
+                   (model/make-entry {:id "tk1" :type :task :date "2026-12-01" :order 0 :text "Ship app" :completed false})
+                   (model/make-entry {:id "ob1" :type :observation :date "2026-12-01" :order 0 :text "First note"})
+                   (model/make-entry {:id "ob2" :type :observation :date "2026-12-01" :order 1 :text "Second note"})]))
+
+(deftest select-edit-and-close-entry-test
+  (let [s0 (base-state)
+        {:keys [state]} (actions/plan-action s0 [:entry/select "ev1"])]
+    (is (= "ev1" (:editing-id state)))
+
+    (testing "updating text marks dirty and schedules debounced sync"
+      (let [{s2 :state eff2 :effects} (actions/plan-action state [:entry/update-field "ev1" :text "Daily standup"])]
+        (is (= "Daily standup" (:text (model/find-entry (:entries s2) "ev1"))))
+        (is (true? (:dirty? s2)))
+        (is (= [[:effect/sync-entries {:debounced? true}]] eff2))
+
+        (testing "closing editor flushes pending sync immediately"
+          (let [{s3 :state eff3 :effects} (actions/plan-action s2 [:entry/close-editor])]
+            (is (nil? (:editing-id s3)))
+            (is (false? (:dirty? s3)))
+            (is (= [[:effect/sync-entries {:immediate? true}]] eff3))))))))
+
+(deftest task-toggle-and-hide-completed-test
+  (let [s0 (base-state)
+        {s1 :state eff1 :effects} (actions/plan-action s0 [:ui/toggle-hide-completed])]
+    (is (true? (:hide-completed? s1)))
+    (is (= [[:effect/save-prefs {:hide-completed? true}]] eff1))
+
+    (let [{s2 :state eff2 :effects} (actions/plan-action s1 [:entry/toggle-task "tk1"])]
+      (is (true? (:completed (model/find-entry (:entries s2) "tk1"))))
+      (is (= "tk1" (get-in s2 [:toast :undo-task-id])))
+      (is (= [[:effect/sync-entries {:immediate? true}]] eff2))
+
+      (let [{s3 :state} (actions/plan-action s2 [:ui/undo-complete-task "tk1"])]
+        (is (false? (:completed (model/find-entry (:entries s3) "tk1"))))))))
+
+(deftest delete-and-undo-test
+  (let [s0 (assoc (base-state) :editing-id "ev1")
+        {s1 :state eff1 :effects} (actions/plan-action s0 [:entry/delete "ev1"])]
+    (is (nil? (model/find-entry (:entries s1) "ev1")))
+    (is (nil? (:editing-id s1)))
+    (is (true? (get-in s1 [:toast :undo-delete?])))
+    (is (= [[:effect/sync-entries {:immediate? true}]] eff1))
+
+    (let [{s2 :state eff2 :effects} (actions/plan-action s1 [:ui/undo-delete])]
+      (is (some? (model/find-entry (:entries s2) "ev1")))
+      (is (nil? (:toast s2)))
+      (is (= [[:effect/sync-entries {:immediate? true}]] eff2)))))
+
+(deftest composer-create-entry-test
+  (let [s0 (base-state)
+        {s1 :state} (actions/plan-action s0 [:composer/open "2026-12-02" :event])
+        {s2 :state} (actions/plan-action s1 [:composer/update-field :time "15:30"])
+        {s3 :state} (actions/plan-action s2 [:composer/update-field :text "Flight to SFO"])
+        {s4 :state eff4 :effects} (actions/plan-action s3 [:composer/submit])
+        created (first (filter #(= "Flight to SFO" (:text %)) (:entries s4)))]
+    (is (nil? (:composer s4)))
+    (is (some? created))
+    (is (= :event (:type created)))
+    (is (= "2026-12-02" (:date created)))
+    (is (= "15:30" (:time created)))
+    (is (= [[:effect/sync-entries {:immediate? true}]] eff4))))
+
+(deftest observation-move-action-test
+  (let [s0 (base-state)
+        {s1 :state eff1 :effects} (actions/plan-action s0 [:entry/move-observation "ob2" :up])]
+    (is (= ["ob2" "ob1"]
+           (mapv :id (model/day-observations-sorted (:entries s1) "2026-12-01"))))
+    (is (= [[:effect/sync-entries {:immediate? true}]] eff1))))
+
+(deftest google-auth-and-sheet-load-flow-test
+  (let [s0 (actions/initial-state {:today "2026-12-01"})
+        {s-err :state} (actions/plan-action s0 [:auth/sign-in-google])]
+    (is (some? (:auth-error s-err)))
+    (let [{s1 :state} (actions/plan-action s0 [:auth/set-client-id "my-client-id"])
+          {s2 :state eff2 :effects} (actions/plan-action s1 [:auth/sign-in-google])]
+      (is (= :signing-in (:auth-status s2)))
+      (is (= :effect/google-sign-in (ffirst eff2)))
+      (let [{s3 :state eff3 :effects} (actions/plan-action s2 [:auth/google-token-received
+                                                              {:access-token "tok123"
+                                                               :email "user@example.com"}])]
+        (is (= :loading-sheet (:auth-status s3)))
+        (is (= [[:effect/load-or-create-sheet {:access-token "tok123"}]] eff3))
+        (let [{s4 :state eff4 :effects} (actions/plan-action s3 [:sheet/loaded
+                                                                {:spreadsheet-id "sheet-1"
+                                                                 :sheet-title "Entries"
+                                                                 :entries []
+                                                                 :row-count 1
+                                                                 :created? true}])]
+          (is (= :ready (:auth-status s4)))
+          (is (= "sheet-1" (:spreadsheet-id s4)))
+          (is (some? (:toast s4)))
+          (is (= [[:effect/scroll-to-today {:behavior "auto"}]] eff4)))))))

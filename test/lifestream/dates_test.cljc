@@ -1,0 +1,43 @@
+(ns lifestream.dates-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [lifestream.dates :as dates]))
+
+(deftest parse-and-format-date-test
+  (testing "valid dates round-trip"
+    (is (= {:year 2026 :month 12 :day 1} (dates/parse-date "2026-12-01")))
+    (is (= "2026-12-01" (dates/format-date {:year 2026 :month 12 :day 1})))
+    (is (true? (dates/valid-date? "2024-02-29")))
+    (is (false? (dates/valid-date? "2026-02-29")))
+    (is (false? (dates/valid-date? "2026-13-01")))
+    (is (false? (dates/valid-date? "not-a-date")))))
+
+(deftest date-arithmetic-test
+  (testing "epoch, leap years, year boundaries, and diff-days"
+    (is (= 0 (dates/iso->days "1970-01-01")))
+    (is (= "1970-01-01" (dates/days->iso 0)))
+    (is (= "2024-03-01" (dates/add-days "2024-02-28" 2)))
+    (is (= "2025-03-01" (dates/add-days "2025-02-28" 1)))
+    (is (= "2027-01-01" (dates/add-days "2026-12-31" 1)))
+    (is (= "2025-12-31" (dates/add-days "2026-01-01" -1)))
+    (is (= 31 (dates/diff-days "2026-12-01" "2027-01-01")))
+    (is (= -1 (dates/diff-days "2026-12-01" "2026-11-30")))))
+
+(deftest weekday-and-formatting-test
+  (testing "weekdays and month headers"
+    (is (= "THU" (dates/weekday-short-name "1970-01-01")))
+    (is (= "TUE" (dates/weekday-short-name "2026-12-01")))
+    (is (= "Tuesday" (dates/weekday-long-name "2026-12-01")))
+    (is (= "December 2026" (dates/format-month-year "2026-12-01")))
+    (is (= "2026-12" (dates/month-year-key "2026-12-01"))))
+
+  (testing "12-hour time formatting"
+    (is (= "12:00 AM" (dates/format-time-12h "00:00")))
+    (is (= "9:05 AM" (dates/format-time-12h "09:05")))
+    (is (= "12:30 PM" (dates/format-time-12h "12:30")))
+    (is (= "5:45 PM" (dates/format-time-12h "17:45")))
+    (is (= "" (dates/format-time-12h "")))))
+
+(deftest date-range-test
+  (is (= ["2026-11-30" "2026-12-01" "2026-12-02"]
+         (dates/date-range "2026-11-30" "2026-12-02")))
+  (is (= [] (dates/date-range "2026-12-05" "2026-12-01"))))
