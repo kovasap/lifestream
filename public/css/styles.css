@@ -364,8 +364,13 @@ button, input, textarea {
   color: var(--danger);
   border: 1px solid #fecaca;
   border-radius: var(--radius-sm);
-  padding: 9px 12px;
+  padding: 10px 12px;
   font-size: 0.8125rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .btn-google {
@@ -674,6 +679,23 @@ button, input, textarea {
   background-color: rgba(28, 25, 23, 0.018);
 }
 
+.day-row.is-drop-target {
+  background-color: #eff6ff;
+  outline: 2px dashed var(--event-color);
+  outline-offset: -2px;
+}
+
+.drop-day-banner {
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--event-color);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
+}
+
 .day-row.is-today {
   background-color: var(--today-wash);
   border-top-color: var(--event-border);
@@ -769,6 +791,31 @@ button, input, textarea {
 .entry-card.is-compact:hover {
   border-color: var(--border-med);
   box-shadow: var(--shadow-sm);
+}
+
+.entry-card.is-compact.is-dragging {
+  opacity: 0.42;
+  cursor: grabbing;
+}
+
+.entry-card.is-compact.is-drag-over {
+  border-top: 2.5px solid var(--obs-color);
+}
+
+.drag-grip {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  cursor: grab;
+  padding-top: 3px;
+  margin-left: -4px;
+  opacity: 0.25;
+  transition: opacity 0.14s ease, color 0.14s ease;
+  flex-shrink: 0;
+}
+.entry-card.is-compact:hover .drag-grip {
+  opacity: 0.85;
+  color: var(--text-secondary);
 }
 
 /* Event compact styling */
@@ -1273,3 +1320,159 @@ button, input, textarea {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Android Companion WebView Mode (Larger Touch-Friendly Controls)
+   ========================================================================== */
+
+.is-android-app {
+  font-size: 16px;
+  -webkit-tap-highlight-color: rgba(37, 99, 235, 0.12);
+}
+
+.is-android-app .feed-container {
+  padding-bottom: 50vh;
+}
+
+.is-android-app .entry-card.is-expanded,
+.is-android-app .composer-card {
+  scroll-margin-top: 84px;
+  scroll-margin-bottom: 120px;
+}
+
+.is-android-app .header-inner {
+  padding: 12px 14px;
+  gap: 10px;
+}
+
+.is-android-app .btn {
+  min-height: 44px;
+  padding: 10px 18px;
+  font-size: 0.95rem;
+  border-radius: var(--radius-md);
+}
+
+.is-android-app .btn-sm {
+  min-height: 40px;
+  padding: 8px 15px;
+  font-size: 0.9rem;
+}
+
+.is-android-app .btn-today {
+  min-height: 42px;
+  padding: 8px 16px;
+  font-size: 0.9rem;
+}
+
+.is-android-app .icon-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-md);
+}
+
+.is-android-app .icon-btn.btn-xs {
+  width: 38px;
+  height: 38px;
+}
+
+.is-android-app .icon {
+  width: 20px;
+  height: 20px;
+}
+
+.is-android-app .toggle-pill {
+  min-height: 42px;
+  padding: 8px 14px 8px 10px;
+  font-size: 0.9rem;
+}
+
+.is-android-app .toggle-track {
+  width: 36px;
+  height: 20px;
+}
+
+.is-android-app .toggle-thumb {
+  width: 16px;
+  height: 16px;
+}
+
+.is-android-app .toggle-pill.is-active .toggle-thumb {
+  transform: translateX(16px);
+}
+
+.is-android-app .entry-card.is-compact {
+  padding: 13px 14px;
+  gap: 12px;
+  border-radius: var(--radius-md);
+}
+
+.is-android-app .entry-text {
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.is-android-app .task-checkbox-wrap {
+  width: 34px;
+  height: 34px;
+  margin: -4px 0 -4px -4px;
+}
+
+.is-android-app .checkbox-box {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border-width: 2px;
+}
+
+.is-android-app .task-checkbox:checked + .checkbox-box::after {
+  width: 6px;
+  height: 12px;
+}
+
+.is-android-app .type-pill {
+  min-height: 40px;
+  padding: 8px 14px;
+  font-size: 0.9rem;
+}
+
+.is-android-app .meta-input {
+  min-height: 42px;
+  padding: 8px 12px;
+  font-size: 0.95rem;
+}
+
+.is-android-app .day-quick-add {
+  opacity: 1;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.is-android-app .quick-add-btn {
+  min-height: 40px;
+  padding: 8px 14px;
+  font-size: 0.875rem;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+}
+
+.is-android-app .entry-actions {
+  opacity: 1;
+  gap: 4px;
+}
+
+.is-android-app .drag-grip {
+  display: none;
+}
+
+.is-android-app .auth-client-id-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-client-id-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+

@@ -77,6 +77,25 @@
            (mapv :id (model/day-observations-sorted (:entries s1) "2026-12-01"))))
     (is (= [[:effect/sync-entries {:immediate? true}]] eff1))))
 
+(deftest drag-entry-to-different-day-and-undo-test
+  (let [s0 (base-state)
+        {s1 :state} (actions/plan-action s0 [:entry/drag-start "ev1"])
+        {s2 :state} (actions/plan-action s1 [:entry/drag-over-day "2026-12-04"])]
+    (is (= "ev1" (:dragging-id s2)))
+    (is (= "2026-12-04" (:drag-over-date s2)))
+    (let [{s3 :state eff3 :effects} (actions/plan-action s2 [:entry/drop-on-day "2026-12-04"])
+          moved (model/find-entry (:entries s3) "ev1")]
+      (is (= "2026-12-04" (:date moved)))
+      (is (= "10:00" (:time moved)))
+      (is (nil? (:dragging-id s3)))
+      (is (nil? (:drag-over-date s3)))
+      (is (true? (get-in s3 [:toast :undo-move?])))
+      (is (= [[:effect/sync-entries {:immediate? true}]] eff3))
+      (let [{s4 :state eff4 :effects} (actions/plan-action s3 [:ui/undo-move])]
+        (is (= "2026-12-01" (:date (model/find-entry (:entries s4) "ev1"))))
+        (is (nil? (:toast s4)))
+        (is (= [[:effect/sync-entries {:immediate? true}]] eff4))))))
+
 (deftest google-auth-and-sheet-load-flow-test
   (let [s0 (actions/initial-state {:today "2026-12-01"})
         {s-err :state} (actions/plan-action s0 [:auth/sign-in-google])]

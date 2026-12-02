@@ -23,9 +23,21 @@ It should show a single vertical scrolling feed like the Google calendar "schedu
 
 Clicking on an entry should allow you to edit or delete it.  It should get bigger in the UI when you do this and a cursor should appear letting you start typing with one click.  
 
+You should be able to click and drag entries to move them to different dates.
+
 Tasks should have a checkbox on them that lets you easily mark them as completed.
 
 There should be a toggle on the screen to let you hide completed tasks.
+
+### Android App
+
+There should also be a companion android app.  This app should include a widget that can be placed on the home screen and interacted with like the Google calendar schedule widget.
+
+The app should send push notifications when new events are coming up.
+
+It should also send push notifications for all tasks that occur on that day.  These push notifications should include an option to mark the task as complete, like the google tasks app.
+
+When opening the app, you should see the same UI as the web app, but with larger buttons that are easier to interact with from a phone.
 
 ## Running the Web App
 
@@ -67,4 +79,46 @@ You can also click **Try Demo Mode** on the sign-in screen to explore the app im
 ```bash
 npm test
 ```
+
+## Running the Android Companion App
+
+The Android companion app lives in `android/`. It bundles the compiled static web app inside a native Kotlin shell with touch-sized controls, an interactive home screen Schedule widget, and upcoming event & daily task notifications (with a **Mark Complete** action button).
+
+### Prerequisites
+
+- Android SDK installed (set `ANDROID_HOME` or `sdk.dir` in `android/local.properties`; installed locally at `/home/kovas/android-sdk`).
+- Build the static web app first (`npm run build`) so `public/js/main.js` is up to date before packaging the APK.
+
+### Build & Test
+
+```bash
+npm run build
+cd android
+./gradlew testDebugUnitTest assembleDebug
+```
+
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Install it on a USB-connected Android device with:
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Android Google OAuth Setup
+
+For native Google Sign-In on Android (using the same Google Cloud project and `drive.file` scope as the web app):
+
+1. Print your debug keystore SHA-1 fingerprint:
+   ```bash
+   keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android -keypass android | grep SHA1
+   ```
+2. In Google Cloud Console → **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** of type **Android**:
+   - **Package name:** `com.lifestream.app`
+   - **SHA-1 certificate fingerprint:** paste the SHA-1 from step 1.
+3. Because both the Web and Android OAuth Client IDs live in the same Google Cloud project, both frontends automatically share access to the same `"Lifestream"` Google Sheet via the `drive.file` scope.
+
+### Widget & Notifications
+
+- **Home Screen Widget:** Long-press your home screen → **Widgets** → add **Lifestream Schedule**. You can scroll upcoming days, check off tasks directly on the widget, tap entries to open them, tap **+** to add an entry, or tap **↻** to refresh from Google Sheets.
+- **Notifications:** Tap the gear icon in the Android app header to configure the upcoming event reminder lead time (default **15 minutes before**), the daily task reminder time (default **9:00 AM**), or send test notifications.
+
 

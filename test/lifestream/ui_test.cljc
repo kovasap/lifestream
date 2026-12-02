@@ -66,3 +66,34 @@
     (is (= [[:dom/focus-end :dom/node]]
            (:replicant/on-mount (node-attrs (first textareas)))))
     (is (= 1 (count delete-btns)))))
+
+(deftest all-compact-entries-draggable-and-day-drop-target-test
+  (let [st (assoc (actions/initial-state {:today "2026-12-01"})
+                  :storage-mode :demo
+                  :auth-status :ready
+                  :window-before 0
+                  :window-after 1
+                  :dragging-id "e1"
+                  :drag-over-date "2026-12-02"
+                  :entries [(model/make-entry {:id "e1" :type :event :date "2026-12-01" :time "14:00" :text "Meet Alice"})
+                            (model/make-entry {:id "t1" :type :task :date "2026-12-01" :order 0 :text "Do laundry"})
+                            (model/make-entry {:id "o1" :type :observation :date "2026-12-01" :order 0 :text "Sunny"})])
+        tree (ui/root-view st)
+        cards (find-nodes tree #(= :div.entry-card.is-compact (first %)))
+        banners (find-nodes tree #(= :div.drop-day-banner (first %)))]
+    (is (= 3 (count cards)))
+    (is (every? #(= "true" (:draggable (node-attrs %))) cards))
+    (is (= 1 (count banners)))))
+
+(deftest android-mode-renders-settings-button-and-touch-class-test
+  (let [demo-st (assoc (actions/initial-state {:today "2026-12-01" :android-mode? true})
+                       :storage-mode :demo
+                       :auth-status :ready
+                       :window-before 0
+                       :window-after 0)
+        google-st (assoc demo-st :storage-mode :google)
+        demo-tree (ui/root-view demo-st)
+        google-tree (ui/root-view google-st)]
+    (is (= "is-android-app" (:class (node-attrs demo-tree))))
+    (is (= 1 (count (find-nodes demo-tree #(= :button.icon-btn.btn-android-settings (first %))))))
+    (is (= 1 (count (find-nodes google-tree #(= :button.icon-btn.btn-android-settings (first %))))))))

@@ -51,12 +51,18 @@
    [:circle {:cx "5.5" :cy "11.5" :r "1.1"}]
    [:circle {:cx "10.5" :cy "11.5" :r "1.1"}]])
 
+(defn- icon-settings []
+  [:svg.icon {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:circle {:cx "8" :cy "8" :r "2.25" :stroke "currentColor" :stroke-width "1.4"}]
+   [:path {:d "M8 2.25v1.4M8 12.35v1.4M2.25 8h1.4M12.35 8h1.4M3.93 3.93l1 1M11.07 11.07l1 1M12.07 3.93l-1 1M4.93 11.07l-1 1"
+           :stroke "currentColor" :stroke-width "1.4" :stroke-linecap "round"}]])
+
 ;; --- Auth / Onboarding Screen ---
 
 (defn auth-view [state]
-  (let [{:keys [google-client-id auth-status auth-error]} state
+  (let [{:keys [google-client-id auth-status auth-error android-mode?]} state
         busy? (contains? #{:signing-in :loading-sheet} auth-status)]
-    [:div.auth-shell
+    [:div.auth-shell {:class (when android-mode? "is-android-app")}
      [:div.auth-card
       [:div.auth-brand
        [:div.brand-dot]
@@ -76,31 +82,39 @@
         [:span.cat-desc "Checkable daily to-dos"]]]
 
       [:div.auth-section
-       [:label.field-label {:for "google-client-id"} "Google OAuth Client ID"]
-       [:input#google-client-id.text-input
-        {:type "text"
-         :placeholder "1234567890-abc.apps.googleusercontent.com"
-         :value (or google-client-id "")
-         :disabled busy?
-         :on {:input [[:auth/set-client-id :event/target.value]]
-              :keydown [[:auth/client-id-keydown :event/key]]}}]
-       [:p.field-hint
-        "Pure static app — uses the minimal "
-        [:code "drive.file"]
-        " scope so it can only access the "
-        [:strong "\"Lifestream\""]
-        " spreadsheet it creates."]
+       (when-not android-mode?
+         [:div.auth-client-id-fields
+          [:label.field-label {:for "google-client-id"} "Google OAuth Client ID"]
+          [:input#google-client-id.text-input
+           {:type "text"
+            :placeholder "1234567890-abc.apps.googleusercontent.com"
+            :value (or google-client-id "")
+            :disabled busy?
+            :on {:input [[:auth/set-client-id :event/target.value]]
+                 :keydown [[:auth/client-id-keydown :event/key]]}}]
+          [:p.field-hint
+           "Pure static app — uses the minimal "
+           [:code "drive.file"]
+           " scope so it can only access the "
+           [:strong "\"Lifestream\""]
+           " spreadsheet it creates."]
 
-       [:details.setup-help
-        [:summary "How to get a Google OAuth Client ID"]
-        [:ol
-         [:li "Open Google Cloud Console → APIs & Services → Library and enable "
-          [:strong "Google Sheets API"] " and " [:strong "Google Drive API"] "."]
-         [:li "Under OAuth consent screen → Audience, add your Google account under "
-          [:strong "Test users"] " (or publish the app; " [:code "drive.file"] " is a non-sensitive scope)."]
-         [:li "Create an OAuth 2.0 Client ID (type: " [:strong "Web application"] ") and add this page's origin (e.g. "
-          [:code "http://localhost:8080"] ") under Authorized JavaScript origins."]
-         [:li "Paste the Client ID above (or set it in " [:code "public/config.js"] ") and sign in."]]]
+          [:details.setup-help
+           [:summary "How to get a Google OAuth Client ID"]
+           [:ol
+            [:li "Open Google Cloud Console → APIs & Services → Library and enable "
+             [:strong "Google Sheets API"] " and " [:strong "Google Drive API"] "."]
+            [:li "Under OAuth consent screen → Audience, add your Google account under "
+             [:strong "Test users"] " (or publish the app; " [:code "drive.file"] " is a non-sensitive scope)."]
+            [:li "Create an OAuth 2.0 Client ID (type: " [:strong "Web application"] ") and add this page's origin (e.g. "
+             [:code "http://localhost:8080"] ") under Authorized JavaScript origins."]
+            [:li "Paste the Client ID above (or set it in " [:code "public/config.js"] ") and sign in."]]]])
+
+       (when android-mode?
+         [:p.field-hint
+          "Connect your Google account to sync with your "
+          [:strong "\"Lifestream\""]
+          " spreadsheet (only files created by Lifestream can be accessed)."])
 
        (when auth-error
          [:div.auth-error {:role "alert"} auth-error])
@@ -134,7 +148,7 @@
        [:span.sync-pill.is-demo "Local Demo"]
        [:button.btn.btn-ghost.btn-sm
         {:type "button"
-         :on {:click [[:auth/sign-out]]}}
+         :on {:click [[:event/stop-propagation] [:auth/sign-out]]}}
         "Connect Google Sheet"]]
       [:div.sync-group
        (case sync-status
@@ -209,6 +223,14 @@
          :on {:click [[:event/stop-propagation] [:composer/open-top :observation]]}}
         (icon-plus)
         [:span "New"]]
+
+       (when (:android-mode? state)
+         [:button.icon-btn.btn-android-settings
+          {:type "button"
+           :title "Notification & Sync Settings"
+           :aria-label "Settings"
+           :on {:click [[:event/stop-propagation] [:android/open-settings]]}}
+          (icon-settings)])
 
        (sync-status-view state)]]]))
 
@@ -321,13 +343,16 @@
               (when (and is-task? completed) "is-completed")
               (when (= dragging-id id) "is-dragging")
               (when (= drag-over-id id) "is-drag-over")]
-      :draggable (when multi-obs? "true")
-      :on (cond-> {:click [[:event/stop-propagation] [:entry/select id]]}
-            multi-obs?
-            (assoc :dragstart [[:entry/drag-start id]]
-                   :dragover [[:event/prevent-default] [:entry/drag-over id]]
-                   :drop [[:event/prevent-default] [:entry/drop id]]
-                   :dragend [[:entry/drag-end]]))}
+      :draggable "true"
+      :title "Click to edit · Drag to move to another date"
+      :on {:click [[:event/stop-propagation] [:entry/select id]]
+           :dragstart [[:event/set-drag-data id] [:entry/drag-start id]]
+           :dragover [[:event/prevent-default] [:event/stop-propagation] [:entry/drag-over id]]
+           :drop [[:event/prevent-default] [:event/stop-propagation] [:entry/drop id]]
+           :dragend [[:entry/drag-end]]}}
+
+     ;; Drag handle grip (all entries can be dragged to another date)
+     [:span.drag-grip {:aria-hidden "true"} (icon-grip)]
 
      ;; Category-specific leading marker
      (cond
@@ -349,9 +374,7 @@
 
        is-obs?
        [:div.entry-leading.obs-leading
-        (if multi-obs?
-          [:span.obs-grip {:title "Drag to reorder"} (icon-grip)]
-          [:span.obs-bullet])])
+        [:span.obs-bullet]])
 
      ;; Entry text
      [:div.entry-content
@@ -447,11 +470,12 @@
 
 (defn- day-row [day state]
   (let [{:keys [date events tasks observations today? past? month-header gap-days]} day
-        {:keys [editing-id composer dragging-id drag-over-id]} state
+        {:keys [editing-id composer dragging-id drag-over-id drag-over-date]} state
         has-entries? (or (seq events) (seq tasks) (seq observations))
         inline-composer? (and composer
                               (= (:mode composer) :inline)
                               (= (:date composer) date))
+        is-drop-target? (= drag-over-date date)
         obs-count (count observations)
         day-num (dates/day-number date)
         weekday (dates/weekday-short-name date)]
@@ -470,7 +494,10 @@
       (cond-> {:data-date date
                :class [(when today? "is-today")
                        (when past? "is-past")
-                       (when (and (not has-entries?) (not inline-composer?)) "is-empty")]}
+                       (when (and (not has-entries?) (not inline-composer?)) "is-empty")
+                       (when is-drop-target? "is-drop-target")]
+               :on {:dragover [[:event/prevent-default] [:entry/drag-over-day date]]
+                    :drop [[:event/prevent-default] [:entry/drop-on-day date]]}}
         today? (assoc :replicant/on-mount [[:dom/register-today-node :dom/node]]))
 
       [:div.day-gutter
@@ -482,6 +509,9 @@
          [:span.today-tag "TODAY"])]
 
       [:div.day-body
+       (when is-drop-target?
+         [:div.drop-day-banner
+          (str "Drop to move to " (dates/format-short-date date))])
        (when has-entries?
          [:div.entries-stack
           ;; 1. Events (sorted chronologically by time)
@@ -536,6 +566,11 @@
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/undo-delete]]}}
         "Undo"])
+     (when (:undo-move? toast)
+       [:button.toast-action
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:ui/undo-move]]}}
+        "Undo"])
      (when-let [tid (:undo-task-id toast)]
        [:button.toast-action
         {:type "button"
@@ -560,7 +595,8 @@
                :composer-date (when (= :inline (get-in state [:composer :mode]))
                                 (get-in state [:composer :date]))})]
     [:div.app-shell
-     {:on {:click [[:entry/close-editor]]}}
+     {:class (when (:android-mode? state) "is-android-app")
+      :on {:click [[:entry/close-editor]]}}
      (header-bar state)
 
      [:main.feed-container

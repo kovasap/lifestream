@@ -5,3 +5,11 @@ public/js/
 target/
 .nrepl-port
 *.log
+
+# Android build artifacts
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/web/
+

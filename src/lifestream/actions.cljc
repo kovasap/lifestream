@@ -5,8 +5,9 @@
 
 (defn initial-state
   ([] (initial-state {}))
-  ([{:keys [today client-id hide-completed?]}]
+  ([{:keys [today client-id hide-completed? android-mode?]}]
    {:today (or today (dates/today-iso))
+    :android-mode? (boolean android-mode?)
     ;; Auth & storage
     :storage-mode nil           ;; nil | :google | :demo
     :auth-status :signed-out    ;; :signed-out | :signing-in | :loading-sheet | :ready
@@ -31,11 +32,13 @@
     ;; Editing & creation
     :editing-id nil
     :composer nil               ;; nil | {:date :type :time :text :mode}
-    ;; Drag & drop for observation reordering
+    ;; Drag & drop (cross-day move & observation reordering)
     :dragging-id nil
     :drag-over-id nil
+    :drag-over-date nil
     ;; Undo & notifications
     :last-deleted nil
+    :last-moved nil
     :toast nil}))
 
 (defn- flush-dirty-effects [state]
@@ -63,17 +66,23 @@
           {:state state :effects []}))
 
       :auth/sign-in-google
-      (let [cid (str/trim (or (:google-client-id state) ""))]
-        (if (str/blank? cid)
-          {:state (assoc state :auth-error "Please enter your Google OAuth Client ID first.")
-           :effects []}
-          {:state (assoc state :auth-status :signing-in :auth-error nil :token-expired? false)
-           :effects [[:effect/google-sign-in {:client-id cid :prompt "select_account"}]]}))
+      (if (:android-mode? state)
+        {:state (assoc state :auth-status :signing-in :auth-error nil :token-expired? false)
+         :effects [[:effect/android-sign-in]]}
+        (let [cid (str/trim (or (:google-client-id state) ""))]
+          (if (str/blank? cid)
+            {:state (assoc state :auth-error "Please enter your Google OAuth Client ID first.")
+             :effects []}
+            {:state (assoc state :auth-status :signing-in :auth-error nil :token-expired? false)
+             :effects [[:effect/google-sign-in {:client-id cid :prompt "select_account"}]]})))
 
       :auth/reauthorize-google
-      (let [cid (str/trim (or (:google-client-id state) ""))]
+      (if (:android-mode? state)
         {:state (assoc state :auth-error nil :sync-error nil)
-         :effects [[:effect/google-sign-in {:client-id cid :prompt ""}]]})
+         :effects [[:effect/android-sign-in]]}
+        (let [cid (str/trim (or (:google-client-id state) ""))]
+          {:state (assoc state :auth-error nil :sync-error nil)
+           :effects [[:effect/google-sign-in {:client-id cid :prompt ""}]]}))
 
       :auth/google-token-received
       (let [[{:keys [access-token email expires-at]}] args
@@ -114,7 +123,9 @@
                      :auth-error nil
                      :sync-status :synced
                      :sync-error nil)
-       :effects [[:effect/load-demo-entries {:today (:today state)}]]}
+       :effects [(if (:android-mode? state)
+                   [:effect/android-enter-demo]
+                   [:effect/load-demo-entries {:today (:today state)}])]}
 
       :demo/entries-loaded
       (let [[entries] args]
@@ -126,11 +137,41 @@
       :auth/sign-out
       {:state (assoc (initial-state {:today (:today state)
                                      :client-id (:google-client-id state)
-                                     :hide-completed? (:hide-completed? state)})
+                                     :hide-completed? (:hide-completed? state)
+                                     :android-mode? (:android-mode? state)})
                      :auth-status :signed-out)
-       :effects (if (:access-token state)
-                  [[:effect/google-revoke-token (:access-token state)]]
-                  [])}
+       :effects (cond
+                  (:android-mode? state) [[:effect/android-sign-out]]
+                  (:access-token state) [[:effect/google-revoke-token (:access-token state)]]
+                  :else [])}
+
+      :android/open-settings
+      {:state state
+       :effects [[:effect/android-open-settings]]}
+
+      :android/send-test-notifications
+      {:state state
+       :effects [[:effect/android-send-test-notifications]]}
+
+      :android/state-pushed
+      (let [[{:keys [storage-mode auth-status entries spreadsheet-id sheet-title
+                     sync-status sync-error auth-error scroll-to-today?]}] args
+            next-status (or auth-status (:auth-status state))
+            becoming-ready? (and (not= (:auth-status state) :ready)
+                                 (= next-status :ready))]
+        {:state (cond-> state
+                  (some? storage-mode) (assoc :storage-mode storage-mode)
+                  (some? auth-status) (assoc :auth-status auth-status)
+                  (some? entries) (assoc :entries (model/sort-entries entries))
+                  (some? spreadsheet-id) (assoc :spreadsheet-id spreadsheet-id)
+                  (some? sheet-title) (assoc :sheet-title sheet-title)
+                  (some? sync-status) (assoc :sync-status sync-status)
+                  (contains? (first args) :sync-error) (assoc :sync-error sync-error)
+                  (contains? (first args) :auth-error) (assoc :auth-error auth-error)
+                  (= sync-status :synced) (assoc :dirty? false))
+         :effects (if (or becoming-ready? scroll-to-today?)
+                    [[:effect/scroll-to-today {:behavior "auto"}]]
+                    [])})
 
       ;; --- Google Sheet Lifecycle ---
       :sheet/loaded
@@ -148,10 +189,17 @@
          :effects [[:effect/scroll-to-today {:behavior "auto"}]]})
 
       :sheet/refresh
-      (if (and (= (:storage-mode state) :google) (:access-token state))
+      (cond
+        (:android-mode? state)
+        {:state (assoc state :sync-status :saving :sync-error nil)
+         :effects [[:effect/android-refresh]]}
+
+        (and (= (:storage-mode state) :google) (:access-token state))
         {:state (assoc state :sync-status :saving :sync-error nil)
          :effects [[:effect/load-or-create-sheet {:access-token (:access-token state)
                                                   :spreadsheet-id (:spreadsheet-id state)}]]}
+
+        :else
         {:state state :effects []})
 
       :sheet/sync-started
@@ -211,6 +259,18 @@
                                  #(assoc % :completed false :updated-at now))
                        :toast nil)
          :effects [[:effect/sync-entries {:immediate? true}]]})
+
+      :ui/undo-move
+      (if-let [{:keys [id from-date from-order]} (:last-moved state)]
+        {:state (assoc state
+                       :entries (model/sort-entries
+                                 (model/update-entry-by-id
+                                  (:entries state) id
+                                  #(assoc % :date from-date :order from-order :updated-at now)))
+                       :last-moved nil
+                       :toast nil)
+         :effects [[:effect/sync-entries {:immediate? true}]]}
+        {:state state :effects []})
 
       ;; --- Entry Selection & Editing ---
       :entry/select
@@ -324,7 +384,7 @@
                          :toast {:message "Entry deleted" :undo-delete? true})
            :effects [[:effect/sync-entries {:immediate? true}]]}))
 
-      ;; --- Observation Ordering ---
+      ;; --- Observation Ordering & Cross-Day Drag-and-Drop ---
       :entry/move-observation
       (let [[id direction] args
             updated (model/reorder-observation (:entries state) id direction now)]
@@ -335,36 +395,98 @@
 
       :entry/drag-start
       (let [[id] args]
-        {:state (assoc state :dragging-id id :drag-over-id nil)
+        {:state (assoc state
+                       :dragging-id id
+                       :drag-over-id nil
+                       :drag-over-date nil)
          :effects []})
+
+      :entry/drag-over-day
+      (let [[target-date] args
+            dragged (model/find-entry (:entries state) (:dragging-id state))]
+        (if (and dragged
+                 (dates/valid-date? target-date)
+                 (not= (:date dragged) target-date))
+          {:state (assoc state :drag-over-date target-date :drag-over-id nil)
+           :effects []}
+          {:state (assoc state :drag-over-date nil)
+           :effects []}))
+
+      :entry/drag-leave-day
+      (let [[date] args]
+        (if (= (:drag-over-date state) date)
+          {:state (assoc state :drag-over-date nil)
+           :effects []}
+          {:state state :effects []}))
+
+      :entry/drop-on-day
+      (let [[target-date] args
+            dragged-id (:dragging-id state)
+            dragged (model/find-entry (:entries state) dragged-id)]
+        (if (and dragged
+                 (dates/valid-date? target-date)
+                 (not= (:date dragged) target-date))
+          (let [updated (model/move-entry-to-date (:entries state) dragged-id target-date now)]
+            {:state (assoc state
+                           :entries updated
+                           :dragging-id nil
+                           :drag-over-id nil
+                           :drag-over-date nil
+                           :last-moved {:id dragged-id
+                                        :from-date (:date dragged)
+                                        :from-order (:order dragged)}
+                           :toast {:message (str "Moved to " (dates/format-short-date target-date))
+                                   :undo-move? true})
+             :effects [[:effect/sync-entries {:immediate? true}]]})
+          {:state (assoc state :dragging-id nil :drag-over-id nil :drag-over-date nil)
+           :effects []}))
 
       :entry/drag-over
       (let [[target-id] args
             dragged (model/find-entry (:entries state) (:dragging-id state))
             target (model/find-entry (:entries state) target-id)]
-        (if (and dragged target
-                 (not= (:id dragged) (:id target))
-                 (= (:type dragged) :observation)
-                 (= (:type target) :observation)
-                 (= (:date dragged) (:date target)))
-          {:state (assoc state :drag-over-id target-id)
+        (cond
+          (or (nil? dragged) (nil? target) (= (:id dragged) (:id target)))
+          {:state state :effects []}
+
+          (and (= (:date dragged) (:date target))
+               (= (:type dragged) :observation)
+               (= (:type target) :observation))
+          {:state (assoc state :drag-over-id target-id :drag-over-date nil)
            :effects []}
+
+          (not= (:date dragged) (:date target))
+          {:state (assoc state :drag-over-date (:date target) :drag-over-id nil)
+           :effects []}
+
+          :else
           {:state state :effects []}))
 
       :entry/drop
       (let [[target-id] args
             dragged-id (:dragging-id state)
-            updated (model/move-observation-to-target (:entries state) dragged-id target-id now)]
-        {:state (assoc state
-                       :entries (model/sort-entries updated)
-                       :dragging-id nil
-                       :drag-over-id nil)
-         :effects (if (not= updated (:entries state))
+            dragged (model/find-entry (:entries state) dragged-id)
+            target (model/find-entry (:entries state) target-id)
+            updated (model/move-entry-to-target (:entries state) dragged-id target-id now)
+            changed? (not= updated (:entries state))
+            date-changed? (and changed? dragged target (not= (:date dragged) (:date target)))]
+        {:state (cond-> (assoc state
+                               :entries (model/sort-entries updated)
+                               :dragging-id nil
+                               :drag-over-id nil
+                               :drag-over-date nil)
+                  date-changed?
+                  (assoc :last-moved {:id dragged-id
+                                      :from-date (:date dragged)
+                                      :from-order (:order dragged)}
+                         :toast {:message (str "Moved to " (dates/format-short-date (:date target)))
+                                 :undo-move? true}))
+         :effects (if changed?
                     [[:effect/sync-entries {:immediate? true}]]
                     [])})
 
       :entry/drag-end
-      {:state (assoc state :dragging-id nil :drag-over-id nil)
+      {:state (assoc state :dragging-id nil :drag-over-id nil :drag-over-date nil)
        :effects []}
 
       ;; --- Entry Composer (Create) ---

@@ -51,6 +51,32 @@
             ids (mapv :id (model/day-observations-sorted res "2026-12-01"))]
         (is (= ["o3" "o1" "o2"] ids))))))
 
+(deftest move-entry-across-dates-test
+  (let [entries [(model/make-entry {:id "e1" :type :event :date "2026-12-01" :time "14:00" :text "Dentist"})
+                 (model/make-entry {:id "t1" :type :task :date "2026-12-01" :order 0 :text "Pay bills" :completed false})
+                 (model/make-entry {:id "o1" :type :observation :date "2026-12-01" :order 0 :text "Note A"})
+                 (model/make-entry {:id "o2" :type :observation :date "2026-12-03" :order 0 :text "Note B"})]]
+    (testing "moving event preserves time and updates date"
+      (let [res (model/move-entry-to-date entries "e1" "2026-12-05" "2026-12-01T12:00:00Z")
+            moved (model/find-entry res "e1")]
+        (is (= "2026-12-05" (:date moved)))
+        (is (= "14:00" (:time moved)))))
+
+    (testing "moving observation to another day appends order after existing observations on target day"
+      (let [res (model/move-entry-to-date entries "o1" "2026-12-03" "2026-12-01T12:00:00Z")
+            obs (model/day-observations-sorted res "2026-12-03")]
+        (is (= ["o2" "o1"] (mapv :id obs)))))
+
+    (testing "dropping observation onto observation on another day places it at target position"
+      (let [res (model/move-entry-to-target entries "o1" "o2" "2026-12-01T12:00:00Z")
+            obs (model/day-observations-sorted res "2026-12-03")]
+        (is (= ["o1" "o2"] (mapv :id obs)))))
+
+    (testing "dropping task onto entry on another day moves task to that day"
+      (let [res (model/move-entry-to-target entries "t1" "o2" "2026-12-01T12:00:00Z")
+            moved (model/find-entry res "t1")]
+        (is (= "2026-12-03" (:date moved)))))))
+
 (deftest hide-completed-and-feed-layout-test
   (let [entries [(model/make-entry {:id "old" :type :event :date "2025-05-10" :time "09:00" :text "Past trip"})
                  (model/make-entry {:id "t-done" :type :task :date "2026-12-01" :order 0 :text "Done" :completed true})

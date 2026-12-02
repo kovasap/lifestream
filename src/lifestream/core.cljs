@@ -2,6 +2,7 @@
   (:require [clojure.walk :as walk]
             [replicant.dom :as r]
             [lifestream.actions :as actions]
+            [lifestream.android-bridge :as android]
             [lifestream.effects :as effects]
             [lifestream.storage :as storage]
             [lifestream.ui :as ui]))
@@ -29,10 +30,13 @@
 
 (defn- handle-dom-modifiers! [replicant-data action-list]
   (when-let [ev (:replicant/dom-event replicant-data)]
-    (doseq [[action-type] action-list]
+    (doseq [[action-type arg1] action-list]
       (case action-type
         :event/stop-propagation (.stopPropagation ev)
         :event/prevent-default (.preventDefault ev)
+        :event/set-drag-data (when-let [dt (.-dataTransfer ev)]
+                               (set! (.-effectAllowed dt) "move")
+                               (.setData dt "text/plain" (str arg1)))
         nil))))
 
 (defn- schedule-toast-dismiss! [dispatch!]
@@ -107,15 +111,20 @@
 
 (defn ^:export init []
   (let [prefs (storage/load-prefs)
-        client-id (storage/load-client-id)]
+        client-id (storage/load-client-id)
+        android? (android/android-mode?)]
     (when (nil? @state)
       (reset! state (actions/initial-state
                      {:client-id client-id
-                      :hide-completed? (:hide-completed? prefs)})))
+                      :hide-completed? (:hide-completed? prefs)
+                      :android-mode? android?})))
     (r/set-dispatch! dispatch!)
     (add-watch state ::render
                (fn [_ _ old-state new-state]
                  (when (not= old-state new-state)
                    (render!))))
     (install-global-listeners!)
+    (when android?
+      (android/install-js-receiver! dispatch!)
+      (android/request-initial-state!))
     (render!)))

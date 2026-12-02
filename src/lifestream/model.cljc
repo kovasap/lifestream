@@ -228,6 +228,50 @@
          (apply-observation-order entries reordered now))
        entries))))
 
+(defn move-entry-to-date
+  "Moves any entry (event, observation, or task) to `target-date`."
+  ([entries entry-id target-date] (move-entry-to-date entries entry-id target-date (dates/now-iso)))
+  ([entries entry-id target-date now]
+   (let [entry (find-entry entries entry-id)]
+     (if (and entry
+              (dates/valid-date? target-date)
+              (not= (:date entry) target-date))
+       (let [new-order (if (= (:type entry) :event)
+                         0.0
+                         (next-order-for-day entries target-date (:type entry)))]
+         (sort-entries
+          (update-entry-by-id
+           entries entry-id
+           #(assoc % :date target-date :order new-order :updated-at now))))
+       entries))))
+
+(defn move-entry-to-target
+  "Handles dropping `dragged-id` onto `target-id`:
+   - If both are observations on the same day, reorders them relative to each other.
+   - If they are on different days, moves `dragged-id` to `target-id`'s date
+     (and inserts at `target-id`'s position if both are observations)."
+  ([entries dragged-id target-id] (move-entry-to-target entries dragged-id target-id (dates/now-iso)))
+  ([entries dragged-id target-id now]
+   (let [dragged (find-entry entries dragged-id)
+         target (find-entry entries target-id)]
+     (cond
+       (or (nil? dragged) (nil? target) (= dragged-id target-id))
+       entries
+
+       (= (:date dragged) (:date target))
+       (if (and (= (:type dragged) :observation)
+                (= (:type target) :observation))
+         (move-observation-to-target entries dragged-id target-id now)
+         entries)
+
+       (and (= (:type dragged) :observation)
+            (= (:type target) :observation))
+       (let [moved (move-entry-to-date entries dragged-id (:date target) now)]
+         (move-observation-to-target moved dragged-id target-id now))
+
+       :else
+       (move-entry-to-date entries dragged-id (:date target) now)))))
+
 (defn visible-entries
   [entries {:keys [hide-completed? editing-id]}]
   (if-not hide-completed?
