@@ -15,6 +15,27 @@ Lifestream is a tool to create, read, update, and delete (CRUD) life log entries
 
 All life log entries are stored in a single Google sheets spreadsheet called "Lifestream".  When using any lifestream frontend the user will be prompted to log into their Google account.  Then the frontend will look for a spreadsheet with this name and load it.  Or create one if one doesn't exist.  
 
+This sheet should have column-specific styling.  To be specific:
+
+ - the "text" column should be wider and wrap text
+ - date fields should be formatted as dates 
+ - the "type" field should have a dropdown menu where you can see the different type options (data validation)
+
+Do other styling as appropriate.
+
+The fields should also be ordered like:
+
+1. Date
+2. text
+3. completed
+4. other fields 
+
+Fields that a user may care about viewing / editing should be placed first in the sheet.
+
+### Import from Google Tasks
+
+Add functionality to import tasks from a specific google tasks list (reminders by default) into the spreadsheet.
+
 ### Web App
 
 The web app should be coded in cljs using replicant as the data model, like https://github.com/kovasap/yatg.  It should be a pure static website with no backend (it should talk directly to the google sheet to get data).
@@ -28,6 +49,14 @@ You should be able to click and drag entries to move them to different dates.
 Tasks should have a checkbox on them that lets you easily mark them as completed.
 
 There should be a toggle on the screen to let you hide completed tasks.
+
+TODO add support for recurring tasks.  These should behave like those in google tasks / calendar.  They should always be visible on every day that they recur.
+
+TODO add brief but stylish animations when a task is checked off, and when any entry is moved from one day to another.
+
+TODO when dragging / dropping entries, they should re-order themselves on a specific day when the user is dragging within a single day.
+
+TODO when refreshing the page you shouldn't need to sign in again.
 
 ### Android App
 
