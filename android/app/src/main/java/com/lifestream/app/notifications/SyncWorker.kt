@@ -1,0 +1,91 @@
+package com.lifestream.app.notifications
+
+import android.content.Context
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.lifestream.app.data.GoogleAuthManager
+import com.lifestream.app.data.LifestreamRepository
+import java.util.concurrent.TimeUnit
+
+class SyncWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val repo = LifestreamRepository(applicationContext)
+        if (repo.storageMode != "google") return Result.success()
+
+        val token = GoogleAuthManager.getAccessTokenSilently(applicationContext)
+            ?: return Result.success()
+
+        val direction = inputData.getString(KEY_DIRECTION) ?: DIR_PULL
+        return try {
+            when (direction) {
+                DIR_PUSH -> repo.pushToGoogle(token, repo.loadCachedEntries())
+                else -> repo.loadFromGoogle(token)
+            }
+            Result.success()
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+
+    companion object {
+        private const val KEY_DIRECTION = "direction"
+        private const val DIR_PULL = "pull"
+        private const val DIR_PUSH = "push"
+        private const val PERIODIC_NAME = "lifestream_periodic_sync"
+        private const val UPLOAD_NAME = "lifestream_upload_sync"
+        private const val REFRESH_NAME = "lifestream_refresh_sync"
+
+        private fun networkConstraints(): Constraints =
+            Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+
+        fun schedulePeriodicSync(context: Context) {
+            val req = PeriodicWorkRequestBuilder<SyncWorker>(30, TimeUnit.MINUTES)
+                .setConstraints(networkConstraints())
+                .setInputData(workDataOf(KEY_DIRECTION to DIR_PULL))
+                .build()
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                PERIODIC_NAME,
+                ExistingPeriodicWorkPolicy.KEEP,
+                req
+            )
+        }
+
+        fun enqueueImmediateUpload(context: Context) {
+            val req = OneTimeWorkRequestBuilder<SyncWorker>()
+                .setConstraints(networkConstraints())
+                .setInputData(workDataOf(KEY_DIRECTION to DIR_PUSH))
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                UPLOAD_NAME,
+                ExistingWorkPolicy.REPLACE,
+                req
+            )
+        }
+
+        fun enqueueImmediatePull(context: Context) {
+            val req = OneTimeWorkRequestBuilder<SyncWorker>()
+                .setConstraints(networkConstraints())
+                .setInputData(workDataOf(KEY_DIRECTION to DIR_PULL))
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                REFRESH_NAME,
+                ExistingWorkPolicy.REPLACE,
+                req
+            )
+        }
+    }
+}

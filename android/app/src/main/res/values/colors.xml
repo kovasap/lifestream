@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_page">#FAFAF9</color>
+    <color name="bg_surface">#FFFFFF</color>
+    <color name="text_primary">#1C1917</color>
+    <color name="text_secondary">#57534E</color>
+    <color name="text_muted">#8C857E</color>
+    <color name="border_light">#EAE8E4</color>
+    <color name="event_color">#2563EB</color>
+    <color name="event_soft">#EFF6FF</color>
+    <color name="task_color">#059669</color>
+    <color name="task_soft">#ECFDF5</color>
+    <color name="obs_color">#B45309</color>
+    <color name="obs_soft">#FFFBEB</color>
+</resources>
