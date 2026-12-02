@@ -2,11 +2,11 @@ package com.lifestream.app.widget
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.Paint
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.RemoteViewsService
+import androidx.core.content.ContextCompat
 import com.lifestream.app.R
 import com.lifestream.app.data.Entry
 import com.lifestream.app.data.EntryType
@@ -23,7 +23,7 @@ class LifestreamWidgetService : RemoteViewsService() {
 
 private sealed class WidgetRow {
     data class DayHeader(val dateIso: String, val label: String, val isToday: Boolean) : WidgetRow()
-    data class EntryItem(val entry: Entry) : WidgetRow()
+    data class EntryItem(val entry: Entry, val displayDate: String, val completedOnDay: Boolean) : WidgetRow()
 }
 
 private class ScheduleWidgetFactory(
@@ -48,21 +48,54 @@ private class ScheduleWidgetFactory(
         val tomorrowIso = today.plusDays(1).toString()
         val hideCompleted = repo.hideCompleted
 
-        val entries = repo.loadCachedEntries()
-            .filter { entry ->
-                entry.date >= todayIso &&
-                    !(hideCompleted && entry.type == EntryType.TASK && entry.completed)
-            }
+        val allEntries = repo.loadCachedEntries()
+        val recurringTasks = allEntries.filter { it.isRecurringTask() }
+        val nonRecurringUpcoming = allEntries.filter { e ->
+            !e.isRecurringTask() &&
+                e.date >= todayIso &&
+                !(hideCompleted && e.type == EntryType.TASK && e.completed)
+        }
 
-        val grouped = entries.groupBy { it.date }.toSortedMap()
+        val dayBuckets = sortedMapOf<String, MutableList<WidgetRow.EntryItem>>()
+
+        for (e in nonRecurringUpcoming) {
+            dayBuckets.getOrPut(e.date) { mutableListOf() }
+                .add(WidgetRow.EntryItem(e, e.date, e.completed))
+        }
+
+        // Expand recurring tasks across the next 14 days (and any upcoming dates that have entries)
+        if (recurringTasks.isNotEmpty()) {
+            val candidateDates = linkedSetOf<String>()
+            for (offset in 0L..14L) {
+                candidateDates.add(today.plusDays(offset).toString())
+            }
+            candidateDates.addAll(dayBuckets.keys)
+
+            for (dateIso in candidateDates) {
+                for (task in recurringTasks) {
+                    if (Entry.recurrenceMatches(task.date, task.recurrence, dateIso)) {
+                        val done = task.completedDates.contains(dateIso)
+                        if (!hideCompleted || !done) {
+                            dayBuckets.getOrPut(dateIso) { mutableListOf() }
+                                .add(WidgetRow.EntryItem(task, dateIso, done))
+                        }
+                    }
+                }
+            }
+        }
+
         val built = ArrayList<WidgetRow>()
-
-        for ((dateIso, dayEntries) in grouped) {
-            val parsed = try {
-                LocalDate.parse(dateIso)
-            } catch (_: Exception) {
-                null
-            }
+        for ((dateIso, items) in dayBuckets) {
+            val sortedItems = items.sortedWith(
+                compareBy<WidgetRow.EntryItem>(
+                    { it.entry.order },
+                    { it.entry.type.sortRank },
+                    { if (it.entry.type == EntryType.EVENT) it.entry.time.ifBlank { "99:99" } else "" },
+                    { it.entry.createdAt },
+                    { it.entry.id }
+                )
+            )
+            val parsed = try { LocalDate.parse(dateIso) } catch (_: Exception) { null }
             val pretty = parsed?.format(headerFormatter) ?: dateIso
             val label = when (dateIso) {
                 todayIso -> "Today · $pretty"
@@ -70,9 +103,7 @@ private class ScheduleWidgetFactory(
                 else -> pretty
             }
             built.add(WidgetRow.DayHeader(dateIso, label, dateIso == todayIso))
-            for (e in dayEntries) {
-                built.add(WidgetRow.EntryItem(e))
-            }
+            built.addAll(sortedItems)
         }
         rows = built
     }
@@ -91,10 +122,8 @@ private class ScheduleWidgetFactory(
             is WidgetRow.DayHeader -> {
                 val rv = RemoteViews(context.packageName, R.layout.widget_item_day_header)
                 rv.setTextViewText(R.id.widget_day_label, row.label)
-                rv.setTextColor(
-                    R.id.widget_day_label,
-                    if (row.isToday) Color.parseColor("#2563EB") else Color.parseColor("#57534E")
-                )
+                val colorRes = if (row.isToday) R.color.event_color else R.color.text_secondary
+                rv.setTextColor(R.id.widget_day_label, ContextCompat.getColor(context, colorRes))
                 rv
             }
 
@@ -124,11 +153,12 @@ private class ScheduleWidgetFactory(
                         rv.setViewVisibility(R.id.widget_entry_checkbox, View.VISIBLE)
                         rv.setImageViewResource(
                             R.id.widget_entry_checkbox,
-                            if (entry.completed) R.drawable.ic_check_box_checked else R.drawable.ic_check_box_unchecked
+                            if (row.completedOnDay) R.drawable.ic_check_box_checked else R.drawable.ic_check_box_unchecked
                         )
                         val toggleFillIn = Intent().apply {
                             putExtra(LifestreamWidgetProvider.EXTRA_ITEM_ACTION, LifestreamWidgetProvider.ITEM_ACTION_TOGGLE_TASK)
                             putExtra(LifestreamWidgetProvider.EXTRA_ENTRY_ID, entry.id)
+                            putExtra(LifestreamWidgetProvider.EXTRA_OCCURRENCE_DATE, row.displayDate)
                         }
                         rv.setOnClickFillInIntent(R.id.widget_entry_checkbox, toggleFillIn)
                     }
@@ -139,21 +169,24 @@ private class ScheduleWidgetFactory(
                     }
                 }
 
-                rv.setTextViewText(R.id.widget_entry_text, entry.text.ifBlank { "(Empty)" })
-                val flags = if (entry.type == EntryType.TASK && entry.completed) {
+                val displayText = buildString {
+                    append(entry.text.ifBlank { "(Empty)" })
+                    if (entry.isRecurringTask()) append(" ↻")
+                }
+                rv.setTextViewText(R.id.widget_entry_text, displayText)
+
+                val flags = if (entry.type == EntryType.TASK && row.completedOnDay) {
                     Paint.ANTI_ALIAS_FLAG or Paint.STRIKE_THRU_TEXT_FLAG
                 } else {
                     Paint.ANTI_ALIAS_FLAG
                 }
                 rv.setInt(R.id.widget_entry_text, "setPaintFlags", flags)
-                rv.setTextColor(
-                    R.id.widget_entry_text,
-                    if (entry.type == EntryType.TASK && entry.completed) {
-                        Color.parseColor("#8C857E")
-                    } else {
-                        Color.parseColor("#1C1917")
-                    }
-                )
+                val textColorRes = if (entry.type == EntryType.TASK && row.completedOnDay) {
+                    R.color.text_muted
+                } else {
+                    R.color.text_primary
+                }
+                rv.setTextColor(R.id.widget_entry_text, ContextCompat.getColor(context, textColorRes))
 
                 val openFillIn = Intent().apply {
                     putExtra(LifestreamWidgetProvider.EXTRA_ITEM_ACTION, LifestreamWidgetProvider.ITEM_ACTION_OPEN_ENTRY)

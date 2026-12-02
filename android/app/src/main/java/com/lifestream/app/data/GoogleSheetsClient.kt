@@ -25,13 +25,14 @@ data class LoadedSheet(
 )
 
 /**
- * Direct REST client for Google Drive API v3 and Google Sheets API v4 using the
- * minimal per-file `https://www.googleapis.com/auth/drive.file` scope.
- * Uses the exact same "Lifestream" sheet schema as the ClojureScript web app.
+ * Direct REST client for Google Drive API v3, Google Sheets API v4 (using `drive.file`),
+ * and optional on-demand Google Tasks API v1 import (`tasks.readonly`).
+ * Shares the exact same "Lifestream" sheet schema and column styling as the web app.
  */
 object GoogleSheetsClient {
     private const val SPREADSHEET_NAME = "Lifestream"
     private const val DEFAULT_SHEET_TITLE = "Entries"
+    private const val LAST_COL = "L"
 
     private fun enc(value: String): String =
         URLEncoder.encode(value, StandardCharsets.UTF_8.name())
@@ -39,6 +40,10 @@ object GoogleSheetsClient {
     private fun a1Range(sheetTitle: String, rangeSpec: String): String {
         val escaped = sheetTitle.replace("'", "''")
         return "'$escaped'!$rangeSpec"
+    }
+
+    private fun safeUserEnteredText(raw: String): String {
+        return if (raw.isNotEmpty() && raw[0] in charArrayOf('=', '+', '-', '@')) "'$raw" else raw
     }
 
     private fun requestJson(
@@ -91,11 +96,18 @@ object GoogleSheetsClient {
         }
     }
 
-    private fun rowsToJsonArray(rows: List<List<String>>): JSONArray {
+    private fun rowsToJsonArray(rows: List<List<String>>, escapeUserEntered: Boolean = false): JSONArray {
         val outer = JSONArray()
-        for (row in rows) {
+        rows.forEachIndexed { rowIdx, row ->
             val inner = JSONArray()
-            for (cell in row) inner.put(cell)
+            row.forEachIndexed { colIdx, cell ->
+                val v = if (escapeUserEntered && rowIdx > 0 && (colIdx == 1 || colIdx == 5)) {
+                    safeUserEnteredText(cell)
+                } else {
+                    cell
+                }
+                inner.put(v)
+            }
             outer.put(inner)
         }
         return outer
@@ -115,8 +127,223 @@ object GoogleSheetsClient {
         return out
     }
 
+    private fun colWidthReq(sheetId: Int, colIdx: Int, px: Int): JSONObject {
+        return JSONObject().put(
+            "updateDimensionProperties",
+            JSONObject()
+                .put(
+                    "range",
+                    JSONObject()
+                        .put("sheetId", sheetId)
+                        .put("dimension", "COLUMNS")
+                        .put("startIndex", colIdx)
+                        .put("endIndex", colIdx + 1)
+                )
+                .put("properties", JSONObject().put("pixelSize", px))
+                .put("fields", "pixelSize")
+        )
+    }
+
+    private fun gridRange(sheetId: Int, r1: Int, r2: Int?, c1: Int, c2: Int): JSONObject {
+        return JSONObject().apply {
+            put("sheetId", sheetId)
+            put("startRowIndex", r1)
+            if (r2 != null) put("endRowIndex", r2)
+            put("startColumnIndex", c1)
+            put("endColumnIndex", c2)
+        }
+    }
+
+    private fun applySheetStyling(accessToken: String, spreadsheetId: String, sheetId: Int?) {
+        if (sheetId == null) return
+        val requests = JSONArray()
+
+        // Freeze header row
+        requests.put(
+            JSONObject().put(
+                "updateSheetProperties",
+                JSONObject()
+                    .put(
+                        "properties",
+                        JSONObject()
+                            .put("sheetId", sheetId)
+                            .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+                    )
+                    .put("fields", "gridProperties.frozenRowCount")
+            )
+        )
+
+        // Header styling
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 0, 1, 0, 12))
+                    .put(
+                        "cell",
+                        JSONObject().put(
+                            "userEnteredFormat",
+                            JSONObject()
+                                .put("backgroundColor", JSONObject().put("red", 0.945).put("green", 0.961).put("blue", 0.976))
+                                .put(
+                                    "textFormat",
+                                    JSONObject()
+                                        .put("bold", true)
+                                        .put("fontSize", 10)
+                                        .put("foregroundColor", JSONObject().put("red", 0.11).put("green", 0.098).put("blue", 0.09))
+                                )
+                                .put("verticalAlignment", "MIDDLE")
+                        )
+                    )
+                    .put("fields", "userEnteredFormat(backgroundColor,textFormat,verticalAlignment)")
+            )
+        )
+
+        // Top vertical alignment on data rows
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 0, 12))
+                    .put("cell", JSONObject().put("userEnteredFormat", JSONObject().put("verticalAlignment", "TOP")))
+                    .put("fields", "userEnteredFormat.verticalAlignment")
+            )
+        )
+
+        // Date format on Col A (date)
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 0, 1))
+                    .put(
+                        "cell",
+                        JSONObject().put(
+                            "userEnteredFormat",
+                            JSONObject().put("numberFormat", JSONObject().put("type", "DATE").put("pattern", "yyyy-mm-dd"))
+                        )
+                    )
+                    .put("fields", "userEnteredFormat.numberFormat")
+            )
+        )
+
+        // Wrap text on Col B (text) & Col F (tags)
+        for (col in listOf(1, 5)) {
+            requests.put(
+                JSONObject().put(
+                    "repeatCell",
+                    JSONObject()
+                        .put("range", gridRange(sheetId, 1, null, col, col + 1))
+                        .put("cell", JSONObject().put("userEnteredFormat", JSONObject().put("wrapStrategy", "WRAP")))
+                        .put("fields", "userEnteredFormat.wrapStrategy")
+                )
+            )
+        }
+
+        // Center align Col C (completed)
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 2, 3))
+                    .put("cell", JSONObject().put("userEnteredFormat", JSONObject().put("horizontalAlignment", "CENTER")))
+                    .put("fields", "userEnteredFormat.horizontalAlignment")
+            )
+        )
+
+        // Dropdown validation on Col D (type)
+        val typeVals = JSONArray().apply {
+            listOf("event", "observation", "task").forEach { put(JSONObject().put("userEnteredValue", it)) }
+        }
+        requests.put(
+            JSONObject().put(
+                "setDataValidation",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 3, 4))
+                    .put(
+                        "rule",
+                        JSONObject()
+                            .put("condition", JSONObject().put("type", "ONE_OF_LIST").put("values", typeVals))
+                            .put("showCustomUi", true)
+                            .put("strict", false)
+                    )
+            )
+        )
+
+        // Time format on Col E (time)
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 4, 5))
+                    .put(
+                        "cell",
+                        JSONObject().put(
+                            "userEnteredFormat",
+                            JSONObject().put("numberFormat", JSONObject().put("type", "TIME").put("pattern", "hh:mm"))
+                        )
+                    )
+                    .put("fields", "userEnteredFormat.numberFormat")
+            )
+        )
+
+        // Dropdown validation on Col G (recurrence)
+        val recVals = JSONArray().apply {
+            listOf("daily", "weekdays", "weekly", "monthly", "yearly").forEach {
+                put(JSONObject().put("userEnteredValue", it))
+            }
+        }
+        requests.put(
+            JSONObject().put(
+                "setDataValidation",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 6, 7))
+                    .put(
+                        "rule",
+                        JSONObject()
+                            .put("condition", JSONObject().put("type", "ONE_OF_LIST").put("values", recVals))
+                            .put("showCustomUi", true)
+                            .put("strict", false)
+                    )
+            )
+        )
+
+        // Muted text on metadata columns H..L
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 7, 12))
+                    .put(
+                        "cell",
+                        JSONObject().put(
+                            "userEnteredFormat",
+                            JSONObject().put(
+                                "textFormat",
+                                JSONObject()
+                                    .put("fontSize", 9)
+                                    .put("foregroundColor", JSONObject().put("red", 0.45).put("green", 0.43).put("blue", 0.41))
+                            )
+                        )
+                    )
+                    .put("fields", "userEnteredFormat.textFormat")
+            )
+        )
+
+        // Column widths
+        val widths = listOf(115, 420, 95, 125, 85, 180, 120, 150, 70, 180, 165, 165)
+        widths.forEachIndexed { idx, px -> requests.put(colWidthReq(sheetId, idx, px)) }
+
+        try {
+            val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}:batchUpdate"
+            requestJson(accessToken, url, "POST", JSONObject().put("requests", requests))
+        } catch (_: Exception) {
+            // Styling is best-effort and shouldn't block data loading
+        }
+    }
+
     private fun writeHeaderRow(accessToken: String, spreadsheetId: String, sheetTitle: String) {
-        val rng = a1Range(sheetTitle, "A1:I1")
+        val rng = a1Range(sheetTitle, "A1:${LAST_COL}1")
         val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
             "/values/${enc(rng)}?valueInputOption=RAW"
         val body = JSONObject().apply {
@@ -156,13 +383,11 @@ object GoogleSheetsClient {
         }
         val created = requestJson(accessToken, url, "POST", body)
         val sid = created.getString("spreadsheetId")
-        val title = created.optJSONArray("sheets")
-            ?.optJSONObject(0)
-            ?.optJSONObject("properties")
-            ?.optString("title")
-            ?.takeIf { it.isNotBlank() }
-            ?: DEFAULT_SHEET_TITLE
+        val props = created.optJSONArray("sheets")?.optJSONObject(0)?.optJSONObject("properties")
+        val title = props?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_SHEET_TITLE
+        val sheetId = if (props != null && props.has("sheetId")) props.optInt("sheetId") else null
         writeHeaderRow(accessToken, sid, title)
+        applySheetStyling(accessToken, sid, sheetId)
         return LoadedSheet(sid, title, emptyList(), 1, created = true)
     }
 
@@ -171,34 +396,45 @@ object GoogleSheetsClient {
             "?fields=${enc("properties.title,sheets.properties")}"
         val meta = requestJson(accessToken, metaUrl)
         val sheets = meta.optJSONArray("sheets")
-        var chosenTitle: String? = null
+        var chosenProps: JSONObject? = null
         if (sheets != null) {
             for (i in 0 until sheets.length()) {
-                val t = sheets.optJSONObject(i)?.optJSONObject("properties")?.optString("title")
-                if (t == DEFAULT_SHEET_TITLE) {
-                    chosenTitle = t
+                val p = sheets.optJSONObject(i)?.optJSONObject("properties")
+                if (p?.optString("title") == DEFAULT_SHEET_TITLE) {
+                    chosenProps = p
                     break
                 }
             }
-            if (chosenTitle == null && sheets.length() > 0) {
-                chosenTitle = sheets.optJSONObject(0)?.optJSONObject("properties")?.optString("title")
+            if (chosenProps == null && sheets.length() > 0) {
+                chosenProps = sheets.optJSONObject(0)?.optJSONObject("properties")
             }
         }
-        val sheetTitle = chosenTitle?.takeIf { it.isNotBlank() } ?: DEFAULT_SHEET_TITLE
+        val sheetTitle = chosenProps?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_SHEET_TITLE
+        val sheetId = if (chosenProps != null && chosenProps.has("sheetId")) chosenProps.optInt("sheetId") else null
 
-        val rng = a1Range(sheetTitle, "A1:I")
+        val rng = a1Range(sheetTitle, "A1:$LAST_COL")
         val valsUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(rng)}"
         val valJson = requestJson(accessToken, valsUrl)
         val rows = jsonArrayToRows(valJson.optJSONArray("values"))
         if (rows.isEmpty()) {
             writeHeaderRow(accessToken, spreadsheetId, sheetTitle)
+            applySheetStyling(accessToken, spreadsheetId, sheetId)
             return LoadedSheet(spreadsheetId, sheetTitle, emptyList(), 1, created = false)
+        }
+        val entries = Entry.rowsToEntries(rows)
+        val needsMigration = rows.first() != Entry.SHEET_HEADERS
+        val finalRowCount = if (needsMigration) {
+            val rc = saveEntries(accessToken, spreadsheetId, sheetTitle, entries, rows.size)
+            applySheetStyling(accessToken, spreadsheetId, sheetId)
+            rc
+        } else {
+            rows.size
         }
         return LoadedSheet(
             spreadsheetId = spreadsheetId,
             sheetTitle = sheetTitle,
-            entries = Entry.rowsToEntries(rows),
-            rowCount = rows.size,
+            entries = entries,
+            rowCount = finalRowCount,
             created = false
         )
     }
@@ -224,22 +460,62 @@ object GoogleSheetsClient {
     ): Int {
         val rows = Entry.entriesToRows(entries)
         val newCount = rows.size
-        val writeRng = a1Range(sheetTitle, "A1:I$newCount")
+        val writeRng = a1Range(sheetTitle, "A1:${LAST_COL}$newCount")
         val writeUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
-            "/values/${enc(writeRng)}?valueInputOption=RAW"
+            "/values/${enc(writeRng)}?valueInputOption=USER_ENTERED"
         val body = JSONObject().apply {
             put("range", writeRng)
             put("majorDimension", "ROWS")
-            put("values", rowsToJsonArray(rows))
+            put("values", rowsToJsonArray(rows, escapeUserEntered = true))
         }
         requestJson(accessToken, writeUrl, "PUT", body)
 
         if (prevRowCount > newCount) {
-            val clearRng = a1Range(sheetTitle, "A${newCount + 1}:I$prevRowCount")
+            val clearRng = a1Range(sheetTitle, "A${newCount + 1}:${LAST_COL}$prevRowCount")
             val clearUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
                 "/values/${enc(clearRng)}:clear"
             requestJson(accessToken, clearUrl, "POST", JSONObject())
         }
         return newCount
+    }
+
+    // --- Google Tasks API v1 (On-Demand Import) ---
+
+    fun fetchTaskListsJson(tasksToken: String): String {
+        val json = requestJson(tasksToken, "https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=100")
+        val items = json.optJSONArray("items") ?: JSONArray()
+        val out = JSONArray()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            out.put(
+                JSONObject()
+                    .put("id", item.optString("id", ""))
+                    .put("title", item.optString("title", "Untitled list"))
+            )
+        }
+        return out.toString()
+    }
+
+    fun fetchTasksInListJson(tasksToken: String, listId: String, includeCompleted: Boolean): String {
+        val out = JSONArray()
+        var pageToken: String? = null
+        var pages = 0
+        do {
+            val base = "https://tasks.googleapis.com/tasks/v1/lists/${enc(listId)}/tasks" +
+                "?maxResults=100&showCompleted=$includeCompleted&showHidden=$includeCompleted"
+            val url = if (pageToken.isNullOrBlank()) base else "$base&pageToken=${enc(pageToken)}"
+            val json = requestJson(tasksToken, url)
+            val items = json.optJSONArray("items")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    if (item.optBoolean("deleted", false)) continue
+                    out.put(item)
+                }
+            }
+            pageToken = json.optString("nextPageToken", "").takeIf { it.isNotBlank() }
+            pages++
+        } while (pageToken != null && pages < 20)
+        return out.toString()
     }
 }

@@ -53,13 +53,13 @@ class SyncWorker(
                 .build()
 
         fun schedulePeriodicSync(context: Context) {
-            val req = PeriodicWorkRequestBuilder<SyncWorker>(30, TimeUnit.MINUTES)
+            val req = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(networkConstraints())
                 .setInputData(workDataOf(KEY_DIRECTION to DIR_PULL))
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 PERIODIC_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 req
             )
         }

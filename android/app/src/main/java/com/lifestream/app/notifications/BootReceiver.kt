@@ -13,12 +13,16 @@ class BootReceiver : BroadcastReceiver() {
             action == Intent.ACTION_TIMEZONE_CHANGED
         ) {
             val repo = LifestreamRepository(context)
+            SyncWorker.schedulePeriodicSync(context)
             if (repo.storageMode != null) {
                 NotificationScheduler.rescheduleAll(
                     context,
                     repo.loadCachedEntries(),
                     repo.getSettings()
                 )
+                if (repo.storageMode == "google") {
+                    SyncWorker.enqueueImmediatePull(context)
+                }
             }
         }
     }

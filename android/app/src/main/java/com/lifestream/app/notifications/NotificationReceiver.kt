@@ -12,9 +12,13 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.lifestream.app.R
 import com.lifestream.app.data.Entry
+import com.lifestream.app.data.GoogleAuthManager
 import com.lifestream.app.data.LifestreamRepository
 import com.lifestream.app.ui.MainActivity
 import com.lifestream.app.ui.RescheduleTaskActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 
 class NotificationReceiver : BroadcastReceiver() {
@@ -31,14 +35,30 @@ class NotificationReceiver : BroadcastReceiver() {
             }
 
             ACTION_DAILY_TASKS -> {
-                val repo = LifestreamRepository(context)
-                val todayTasks = NotificationPlanner.openTasksForDate(
-                    repo.loadCachedEntries(),
-                    LocalDate.now()
-                )
-                postDailyTaskNotifications(context, todayTasks)
-                // Re-arm for tomorrow
-                NotificationScheduler.scheduleDailyTasksAlarm(context, repo.getSettings())
+                val pending = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        val repo = LifestreamRepository(context.applicationContext)
+                        if (repo.storageMode == "google") {
+                            try {
+                                val token = GoogleAuthManager.getAccessTokenSilently(context.applicationContext)
+                                if (token != null) {
+                                    repo.loadFromGoogle(token)
+                                }
+                            } catch (_: Exception) {
+                                // Fall back to cached entries when offline
+                            }
+                        }
+                        val todayTasks = NotificationPlanner.openTasksForDate(
+                            repo.loadCachedEntries(),
+                            LocalDate.now()
+                        )
+                        postDailyTaskNotifications(context.applicationContext, todayTasks)
+                        NotificationScheduler.scheduleDailyTasksAlarm(context.applicationContext, repo.getSettings())
+                    } finally {
+                        pending.finish()
+                    }
+                }
             }
         }
     }
@@ -117,6 +137,7 @@ class NotificationReceiver : BroadcastReceiver() {
             val completeIntent = Intent(context, CompleteTaskReceiver::class.java).apply {
                 action = CompleteTaskReceiver.ACTION_MARK_COMPLETE
                 putExtra(CompleteTaskReceiver.EXTRA_ENTRY_ID, task.id)
+                putExtra(CompleteTaskReceiver.EXTRA_OCCURRENCE_DATE, LocalDate.now().toString())
                 putExtra(CompleteTaskReceiver.EXTRA_NOTIFICATION_ID, notifId)
             }
             val completePendingIntent = PendingIntent.getBroadcast(

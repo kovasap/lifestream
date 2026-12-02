@@ -41,3 +41,26 @@
   (is (= ["2026-11-30" "2026-12-01" "2026-12-02"]
          (dates/date-range "2026-11-30" "2026-12-02")))
   (is (= [] (dates/date-range "2026-12-05" "2026-12-01"))))
+
+(deftest recurrence-matching-test
+  (testing "daily, weekdays, weekly, monthly, and yearly recurrence rules"
+    (is (true? (dates/recurrence-matches? "2026-12-01" "daily" "2026-12-01")))
+    (is (true? (dates/recurrence-matches? "2026-12-01" "daily" "2026-12-05")))
+    (is (false? (dates/recurrence-matches? "2026-12-01" "daily" "2026-11-30")))
+
+    ;; 2026-12-05 is Saturday, 2026-12-06 is Sunday, 2026-12-07 is Monday
+    (is (false? (dates/recurrence-matches? "2026-12-01" "weekdays" "2026-12-05")))
+    (is (false? (dates/recurrence-matches? "2026-12-01" "weekdays" "2026-12-06")))
+    (is (true? (dates/recurrence-matches? "2026-12-01" "weekdays" "2026-12-07")))
+
+    ;; Weekly matches same day of week (Tuesday)
+    (is (true? (dates/recurrence-matches? "2026-12-01" "weekly" "2026-12-08")))
+    (is (false? (dates/recurrence-matches? "2026-12-01" "weekly" "2026-12-09")))
+
+    ;; Monthly clamps 31st to Feb 28 in non-leap year
+    (is (true? (dates/recurrence-matches? "2026-01-31" "monthly" "2026-02-28")))
+    (is (false? (dates/recurrence-matches? "2026-01-31" "monthly" "2026-02-27")))
+
+    ;; Yearly
+    (is (true? (dates/recurrence-matches? "2026-12-01" "yearly" "2027-12-01")))
+    (is (false? (dates/recurrence-matches? "2026-12-01" "yearly" "2027-12-02")))))

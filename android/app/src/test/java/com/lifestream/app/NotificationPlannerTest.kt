@@ -56,10 +56,12 @@ class NotificationPlannerTest {
             Entry("t1", EntryType.TASK, "2026-12-01", order = 0.0, text = "Open task", completed = false),
             Entry("t2", EntryType.TASK, "2026-12-01", order = 1.0, text = "Done task", completed = true),
             Entry("t3", EntryType.TASK, "2026-12-02", order = 0.0, text = "Tomorrow task", completed = false),
+            Entry("rec-open", EntryType.TASK, "2026-11-30", order = 2.0, text = "Daily stretch", recurrence = "daily", completedDates = setOf("2026-11-30")),
+            Entry("rec-done", EntryType.TASK, "2026-11-30", order = 3.0, text = "Daily meds", recurrence = "daily", completedDates = setOf("2026-12-01")),
             Entry("e1", EntryType.EVENT, "2026-12-01", time = "10:00", text = "Event")
         )
         val todayTasks = NotificationPlanner.openTasksForDate(entries, LocalDate.of(2026, 12, 1))
-        assertEquals(listOf("t1"), todayTasks.map { it.id })
+        assertEquals(listOf("rec-open", "t1"), todayTasks.map { it.id })
     }
 
     @Test

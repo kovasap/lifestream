@@ -1,6 +1,5 @@
-// Optional static configuration for Lifestream.
-// Set your Google OAuth 2.0 Web Client ID here to pre-fill it for visitors,
-// or leave blank to enter it directly in the sign-in screen (saved in localStorage).
+// Default Google OAuth 2.0 Web Client ID for Lifestream.
+// Can also be overridden per browser in the sign-in screen's advanced zippy (saved in localStorage).
 window.LIFESTREAM_CONFIG = {
-  googleClientId: ""
+  googleClientId: "478242383605-q5afpv46gntu230jlme2r1mbh12uq5tc.apps.googleusercontent.com"
 };

@@ -21,11 +21,27 @@ import com.lifestream.app.ui.MainActivity
  */
 class LifestreamWidgetProvider : AppWidgetProvider() {
 
+    override fun onEnabled(context: Context) {
+        super.onEnabled(context)
+        SyncWorker.schedulePeriodicSync(context)
+        val repo = LifestreamRepository(context)
+        if (repo.storageMode == "google") {
+            SyncWorker.enqueueImmediatePull(context)
+        }
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
+        SyncWorker.schedulePeriodicSync(context)
+        val repo = LifestreamRepository(context)
+        if (repo.storageMode == "google" &&
+            System.currentTimeMillis() - repo.lastSyncMillis > 5 * 60 * 1000L
+        ) {
+            SyncWorker.enqueueImmediatePull(context)
+        }
         for (appWidgetId in appWidgetIds) {
             updateWidget(context, appWidgetManager, appWidgetId)
         }
@@ -37,10 +53,14 @@ class LifestreamWidgetProvider : AppWidgetProvider() {
             ACTION_ITEM_CLICK -> {
                 val itemAction = intent.getStringExtra(EXTRA_ITEM_ACTION)
                 val entryId = intent.getStringExtra(EXTRA_ENTRY_ID)
+                val occurrenceDate = intent.getStringExtra(EXTRA_OCCURRENCE_DATE)
                 when (itemAction) {
                     ITEM_ACTION_TOGGLE_TASK -> {
                         if (!entryId.isNullOrBlank()) {
-                            LifestreamRepository(context).toggleTaskCompleted(entryId)
+                            LifestreamRepository(context).toggleTaskCompleted(
+                                entryId = entryId,
+                                occurrenceDate = occurrenceDate
+                            )
                         }
                     }
 
@@ -71,6 +91,7 @@ class LifestreamWidgetProvider : AppWidgetProvider() {
         const val ACTION_REFRESH = "com.lifestream.app.WIDGET_ACTION_REFRESH"
         const val EXTRA_ITEM_ACTION = "item_action"
         const val EXTRA_ENTRY_ID = "entry_id"
+        const val EXTRA_OCCURRENCE_DATE = "occurrence_date"
         const val ITEM_ACTION_TOGGLE_TASK = "toggle_task"
         const val ITEM_ACTION_OPEN_ENTRY = "open_entry"
 

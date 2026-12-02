@@ -72,8 +72,13 @@ object NotificationPlanner {
 
     fun openTasksForDate(entries: List<Entry>, date: LocalDate): List<Entry> {
         val iso = date.toString()
-        return Entry.sortEntries(entries).filter {
-            it.type == EntryType.TASK && !it.completed && it.date == iso
+        return Entry.sortEntries(entries).filter { e ->
+            if (e.type != EntryType.TASK) return@filter false
+            if (e.isRecurringTask()) {
+                Entry.recurrenceMatches(e.date, e.recurrence, iso) && !e.completedDates.contains(iso)
+            } else {
+                !e.completed && e.date == iso
+            }
         }
     }
 

@@ -5,10 +5,12 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.floor
+import kotlin.math.min
 
 enum class EntryType(val wireName: String, val sortRank: Int) {
     EVENT("event", 0),
@@ -36,8 +38,18 @@ data class Entry(
     val text: String = "",
     val completed: Boolean = false,
     val createdAt: String = Instant.now().toString(),
-    val updatedAt: String = createdAt
+    val updatedAt: String = createdAt,
+    val tags: List<String> = emptyList(),
+    val recurrence: String = "",
+    val completedDates: Set<String> = emptySet()
 ) {
+    fun isRecurringTask(): Boolean = type == EntryType.TASK && recurrence.isNotBlank()
+
+    fun isCompletedOnDate(dateIso: String): Boolean {
+        if (type != EntryType.TASK) return false
+        return if (isRecurringTask()) completedDates.contains(dateIso) else completed
+    }
+
     fun formattedTime12h(): String {
         val norm = normalizeTime(time)
         if (norm.isEmpty()) return ""
@@ -64,6 +76,7 @@ data class Entry(
     }
 
     fun toJson(): JSONObject {
+        val rec = if (type == EntryType.TASK) normalizeRecurrence(recurrence) else ""
         return JSONObject().apply {
             put("id", id)
             put("type", type.wireName)
@@ -71,33 +84,59 @@ data class Entry(
             put("time", if (type == EntryType.EVENT) normalizeTime(time) else "")
             put("order", order)
             put("text", text)
-            put("completed", if (type == EntryType.TASK) completed else false)
+            put("completed", if (type == EntryType.TASK && rec.isEmpty()) completed else false)
+            put("tags", JSONArray(normalizeTags(tags)))
+            put("recurrence", rec)
+            put("completedDates", JSONArray(completedDates.sorted()))
             put("createdAt", createdAt)
             put("updatedAt", updatedAt)
         }
     }
 
     fun toSheetRow(): List<String> {
+        val rec = if (type == EntryType.TASK) normalizeRecurrence(recurrence) else ""
         val orderStr = if (order == floor(order)) order.toLong().toString() else order.toString()
+        val completedCell = if (type == EntryType.TASK && rec.isEmpty()) {
+            if (completed) "TRUE" else "FALSE"
+        } else {
+            ""
+        }
+        val completedDatesCell = if (type == EntryType.TASK && rec.isNotEmpty()) {
+            completedDates.sorted().joinToString(",")
+        } else {
+            ""
+        }
         return listOf(
-            id,
-            type.wireName,
             date,
-            if (type == EntryType.EVENT) normalizeTime(time) else "",
-            orderStr,
             text,
-            if (type == EntryType.TASK) if (completed) "true" else "false" else "",
+            completedCell,
+            type.wireName,
+            if (type == EntryType.EVENT) normalizeTime(time) else "",
+            normalizeTags(tags).joinToString(", "),
+            rec,
+            completedDatesCell,
+            orderStr,
+            id,
             createdAt,
             updatedAt
         )
     }
 
     companion object {
+        // User-facing columns first, metadata columns last (matches CLJS model.cljc)
         val SHEET_HEADERS = listOf(
+            "date", "text", "completed", "type", "time", "tags", "recurrence", "completed_dates",
+            "order", "id", "created_at", "updated_at"
+        )
+
+        private val LEGACY_SHEET_HEADERS = listOf(
             "id", "type", "date", "time", "order", "text", "completed", "created_at", "updated_at"
         )
 
+        private val VALID_RECURRENCES = setOf("daily", "weekdays", "weekly", "monthly", "yearly")
         private val TIME_REGEX = Regex("^(\\d{1,2}):(\\d{2})(?::\\d{2})?$")
+        private val SLASH_YMD = Regex("^(\\d{4})/(\\d{1,2})/(\\d{1,2})$")
+        private val SLASH_MDY = Regex("^(\\d{1,2})/(\\d{1,2})/(\\d{4})$")
 
         fun normalizeTime(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
@@ -108,14 +147,56 @@ data class Entry(
             return String.format(Locale.US, "%02d:%02d", h, m)
         }
 
-        fun isValidDate(raw: String?): Boolean {
-            if (raw.isNullOrBlank()) return false
-            return try {
-                LocalDate.parse(raw.trim())
-                true
+        fun normalizeDate(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val trimmed = raw.trim()
+            try {
+                return LocalDate.parse(trimmed).toString()
             } catch (_: Exception) {
-                false
+                // try slash formats returned by Google Sheets locale formatting
             }
+            SLASH_YMD.matchEntire(trimmed)?.let { m ->
+                val cand = String.format(
+                    Locale.US, "%04d-%02d-%02d",
+                    m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt()
+                )
+                return try { LocalDate.parse(cand).toString() } catch (_: Exception) { null }
+            }
+            SLASH_MDY.matchEntire(trimmed)?.let { m ->
+                val cand = String.format(
+                    Locale.US, "%04d-%02d-%02d",
+                    m.groupValues[3].toInt(), m.groupValues[1].toInt(), m.groupValues[2].toInt()
+                )
+                return try { LocalDate.parse(cand).toString() } catch (_: Exception) { null }
+            }
+            return null
+        }
+
+        fun isValidDate(raw: String?): Boolean = normalizeDate(raw) != null
+
+        fun normalizeRecurrence(raw: String?): String {
+            val s = raw?.trim()?.lowercase(Locale.US) ?: ""
+            return if (s in VALID_RECURRENCES) s else ""
+        }
+
+        fun normalizeTags(raw: List<String>?): List<String> {
+            if (raw.isNullOrEmpty()) return emptyList()
+            val out = LinkedHashSet<String>()
+            for (item in raw) {
+                val clean = item.trim().trimStart('#').replace(",", "").trim()
+                if (clean.isNotEmpty()) out.add(clean)
+            }
+            return out.toList()
+        }
+
+        fun parseTagsCsv(raw: String?): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return normalizeTags(raw.split(","))
+        }
+
+        fun parseCompletedDatesCsv(raw: String?): Set<String> {
+            if (raw.isNullOrBlank()) return emptySet()
+            return raw.split(",").mapNotNull { normalizeDate(it) }.toSet()
         }
 
         private fun parseBool(raw: String?): Boolean {
@@ -123,14 +204,54 @@ data class Entry(
             return s in setOf("true", "1", "yes", "y", "x")
         }
 
+        fun recurrenceMatches(startIso: String, recurrence: String, targetIso: String): Boolean {
+            val rec = normalizeRecurrence(recurrence)
+            val start = try { LocalDate.parse(startIso) } catch (_: Exception) { return false }
+            val target = try { LocalDate.parse(targetIso) } catch (_: Exception) { return false }
+            if (rec.isEmpty()) return start == target
+            if (target.isBefore(start)) return false
+            return when (rec) {
+                "daily" -> true
+                "weekdays" -> target.dayOfWeek.value in 1..5
+                "weekly" -> target.dayOfWeek == start.dayOfWeek
+                "monthly" -> {
+                    val maxDay = YearMonth.of(target.year, target.monthValue).lengthOfMonth()
+                    target.dayOfMonth == min(start.dayOfMonth, maxDay)
+                }
+                "yearly" -> {
+                    val maxDay = YearMonth.of(target.year, target.monthValue).lengthOfMonth()
+                    target.monthValue == start.monthValue &&
+                        target.dayOfMonth == min(start.dayOfMonth, maxDay)
+                }
+                else -> false
+            }
+        }
+
         fun fromJson(obj: JSONObject): Entry {
             val type = EntryType.fromString(obj.optString("type"))
-            val rawDate = obj.optString("date")
-            val safeDate = if (isValidDate(rawDate)) rawDate.trim() else LocalDate.now().toString()
+            val safeDate = normalizeDate(obj.optString("date")) ?: LocalDate.now().toString()
             val now = Instant.now().toString()
             val rawId = obj.optString("id").trim()
             val created = obj.optString("createdAt").ifBlank { now }
             val updated = obj.optString("updatedAt").ifBlank { created }
+            val rec = if (type == EntryType.TASK) normalizeRecurrence(obj.optString("recurrence")) else ""
+
+            val tagsList = mutableListOf<String>()
+            val tagsArr = obj.optJSONArray("tags")
+            if (tagsArr != null) {
+                for (i in 0 until tagsArr.length()) {
+                    tagsList.add(tagsArr.optString(i, ""))
+                }
+            }
+
+            val compDates = mutableSetOf<String>()
+            val compArr = obj.optJSONArray("completedDates")
+            if (compArr != null) {
+                for (i in 0 until compArr.length()) {
+                    normalizeDate(compArr.optString(i, ""))?.let { compDates.add(it) }
+                }
+            }
+
             return Entry(
                 id = rawId.ifEmpty { UUID.randomUUID().toString() },
                 type = type,
@@ -138,9 +259,12 @@ data class Entry(
                 time = if (type == EntryType.EVENT) normalizeTime(obj.optString("time")) else "",
                 order = obj.optDouble("order", 0.0).let { if (it.isNaN()) 0.0 else it },
                 text = obj.optString("text", ""),
-                completed = if (type == EntryType.TASK) obj.optBoolean("completed", false) else false,
+                completed = if (type == EntryType.TASK && rec.isEmpty()) obj.optBoolean("completed", false) else false,
                 createdAt = created,
-                updatedAt = updated
+                updatedAt = updated,
+                tags = normalizeTags(tagsList),
+                recurrence = rec,
+                completedDates = if (type == EntryType.TASK && rec.isNotEmpty()) compDates else emptySet()
             )
         }
 
@@ -161,23 +285,45 @@ data class Entry(
             return sortEntries(result)
         }
 
+        private fun normalizeHeader(cell: String): String =
+            cell.trim().lowercase(Locale.US).replace(Regex("[\\s-]+"), "_")
+
         fun isHeaderRow(row: List<String>): Boolean {
-            if (row.size < 2) return false
-            return row[0].trim().equals("id", ignoreCase = true) &&
-                row[1].trim().equals("type", ignoreCase = true)
+            val names = row.map { normalizeHeader(it) }.toSet()
+            return "date" in names && "text" in names && "type" in names
         }
 
-        fun fromSheetRow(row: List<String>, rowIdx: Int = 0): Entry? {
-            fun col(i: Int): String = if (i < row.size) row[i] else ""
-            val id = col(0).trim()
-            val typeStr = col(1).trim()
-            val dateStr = col(2).trim()
-            val timeStr = col(3).trim()
-            val orderStr = col(4).trim()
-            val textStr = col(5)
-            val completedStr = col(6).trim()
-            val createdStr = col(7).trim()
-            val updatedStr = col(8).trim()
+        private fun buildHeaderIndex(headers: List<String>): Map<String, Int> {
+            val map = HashMap<String, Int>()
+            headers.forEachIndexed { idx, h ->
+                val norm = normalizeHeader(h)
+                if (norm.isNotEmpty()) map[norm] = idx
+            }
+            return map
+        }
+
+        fun fromSheetRow(
+            row: List<String>,
+            rowIdx: Int = 0,
+            headerIdx: Map<String, Int> = buildHeaderIndex(SHEET_HEADERS)
+        ): Entry? {
+            fun col(name: String): String {
+                val idx = headerIdx[name] ?: return ""
+                return if (idx < row.size) row[idx] else ""
+            }
+
+            val id = col("id").trim()
+            val typeStr = col("type").trim()
+            val dateStr = col("date").trim()
+            val timeStr = col("time").trim()
+            val orderStr = col("order").trim()
+            val textStr = col("text")
+            val completedStr = col("completed").trim()
+            val tagsStr = col("tags")
+            val recurrenceStr = col("recurrence").trim()
+            val completedDatesStr = col("completed_dates")
+            val createdStr = col("created_at").trim()
+            val updatedStr = col("updated_at").trim()
 
             if (id.isEmpty() && typeStr.isEmpty() && dateStr.isEmpty() && textStr.isBlank()) {
                 return null
@@ -187,25 +333,41 @@ data class Entry(
             val now = Instant.now().toString()
             val created = createdStr.ifEmpty { now }
             val updated = updatedStr.ifEmpty { created }
+            val rec = if (type == EntryType.TASK) normalizeRecurrence(recurrenceStr) else ""
 
             return Entry(
                 id = id.ifEmpty { "row-$rowIdx-${UUID.randomUUID()}" },
                 type = type,
-                date = if (isValidDate(dateStr)) dateStr else LocalDate.now().toString(),
+                date = normalizeDate(dateStr) ?: LocalDate.now().toString(),
                 time = if (type == EntryType.EVENT) normalizeTime(timeStr) else "",
                 order = orderStr.toDoubleOrNull() ?: 0.0,
                 text = textStr,
-                completed = if (type == EntryType.TASK) parseBool(completedStr) else false,
+                completed = if (type == EntryType.TASK && rec.isEmpty()) parseBool(completedStr) else false,
                 createdAt = created,
-                updatedAt = updated
+                updatedAt = updated,
+                tags = parseTagsCsv(tagsStr),
+                recurrence = rec,
+                completedDates = if (type == EntryType.TASK && rec.isNotEmpty()) parseCompletedDatesCsv(completedDatesStr) else emptySet()
             )
         }
 
         fun rowsToEntries(rows: List<List<String>>): List<Entry> {
             if (rows.isEmpty()) return emptyList()
-            val dataRows = if (isHeaderRow(rows.first())) rows.drop(1) else rows
+            val firstRow = rows.first()
+            val hasHeader = isHeaderRow(firstRow)
+            val headerIdx = if (hasHeader) {
+                buildHeaderIndex(firstRow)
+            } else {
+                val secondCol = firstRow.getOrNull(1)?.trim()?.lowercase(Locale.US) ?: ""
+                if (secondCol in setOf("event", "observation", "task")) {
+                    buildHeaderIndex(LEGACY_SHEET_HEADERS)
+                } else {
+                    buildHeaderIndex(SHEET_HEADERS)
+                }
+            }
+            val dataRows = if (hasHeader) rows.drop(1) else rows
             return sortEntries(
-                dataRows.mapIndexedNotNull { idx, r -> fromSheetRow(r, idx) }
+                dataRows.mapIndexedNotNull { idx, r -> fromSheetRow(r, idx, headerIdx) }
             )
         }
 
@@ -220,9 +382,9 @@ data class Entry(
             return entries.sortedWith(
                 compareBy<Entry>(
                     { it.date },
+                    { it.order },
                     { it.type.sortRank },
                     { if (it.type == EntryType.EVENT) it.time.ifBlank { "99:99" } else "" },
-                    { if (it.type == EntryType.EVENT) 0.0 else it.order },
                     { it.createdAt },
                     { it.id }
                 )
@@ -235,21 +397,17 @@ data class Entry(
             targetDate: String,
             now: String = Instant.now().toString()
         ): List<Entry> {
-            if (!isValidDate(targetDate)) return entries
+            val normDate = normalizeDate(targetDate) ?: return entries
             val target = entries.firstOrNull { it.id == entryId } ?: return entries
-            if (target.date == targetDate) return entries
+            if (target.date == normDate) return entries
 
-            val nextOrder = if (target.type == EntryType.EVENT) {
-                0.0
-            } else {
-                val existing = entries.filter { it.date == targetDate && it.type == target.type }
-                if (existing.isEmpty()) 0.0 else existing.maxOf { it.order } + 1.0
-            }
+            val existing = entries.filter { it.date == normDate }
+            val nextOrder = if (existing.isEmpty()) 0.0 else existing.maxOf { it.order } + 1.0
 
             return sortEntries(
                 entries.map { e ->
                     if (e.id == entryId) {
-                        e.copy(date = targetDate, order = nextOrder, updatedAt = now)
+                        e.copy(date = normDate, order = nextOrder, updatedAt = now)
                     } else {
                         e
                     }
@@ -262,15 +420,16 @@ data class Entry(
             fun d(offset: Long) = today.plusDays(offset).toString()
             return sortEntries(
                 listOf(
-                    Entry("demo-yest-event", EntryType.EVENT, d(-1), "10:30", 0.0, "Coffee with Maya at Stumptown", false, now, now),
-                    Entry("demo-yest-obs-1", EntryType.OBSERVATION, d(-1), "", 0.0, "Walked around the lake before sunset.", false, now, now),
-                    Entry("demo-today-event-1", EntryType.EVENT, d(0), "09:30", 0.0, "Team sync & sprint planning", false, now, now),
-                    Entry("demo-today-event-2", EntryType.EVENT, d(0), "17:00", 0.0, "Dentist appointment — Dr. Patel", false, now, now),
-                    Entry("demo-today-task-1", EntryType.TASK, d(0), "", 0.0, "Review quarterly budget spreadsheet", false, now, now),
-                    Entry("demo-today-task-2", EntryType.TASK, d(0), "", 1.0, "Water the indoor plants", true, now, now),
-                    Entry("demo-today-obs-1", EntryType.OBSERVATION, d(0), "", 0.0, "Morning espresso hit the spot.", false, now, now),
-                    Entry("demo-tom-event", EntryType.EVENT, d(1), "12:00", 0.0, "Lunch with Alex", false, now, now),
-                    Entry("demo-tom-task", EntryType.TASK, d(1), "", 0.0, "Send flight confirmation to parents", false, now, now)
+                    Entry("demo-yest-event", EntryType.EVENT, d(-1), "10:30", 0.0, "Coffee with Maya at Stumptown", false, now, now, listOf("social")),
+                    Entry("demo-yest-obs-1", EntryType.OBSERVATION, d(-1), "", 1.0, "Walked around the lake before sunset.", false, now, now, listOf("outdoors")),
+                    Entry("demo-today-event-1", EntryType.EVENT, d(0), "09:30", 0.0, "Team sync & sprint planning", false, now, now, listOf("work")),
+                    Entry("demo-today-event-2", EntryType.EVENT, d(0), "17:00", 1.0, "Dentist appointment — Dr. Patel", false, now, now, listOf("health")),
+                    Entry("demo-today-task-1", EntryType.TASK, d(0), "", 2.0, "Review quarterly budget spreadsheet", false, now, now, listOf("finance")),
+                    Entry("demo-today-task-rec", EntryType.TASK, d(-1), "", 3.0, "Take daily vitamins", false, now, now, listOf("health"), "daily", setOf(d(-1))),
+                    Entry("demo-today-task-2", EntryType.TASK, d(0), "", 4.0, "Water the indoor plants", true, now, now, listOf("home")),
+                    Entry("demo-today-obs-1", EntryType.OBSERVATION, d(0), "", 5.0, "Morning espresso hit the spot.", false, now, now, listOf("journal")),
+                    Entry("demo-tom-event", EntryType.EVENT, d(1), "12:00", 0.0, "Lunch with Alex", false, now, now, listOf("social")),
+                    Entry("demo-tom-task", EntryType.TASK, d(1), "", 1.0, "Send flight confirmation to parents", false, now, now, listOf("travel"))
                 )
             )
         }

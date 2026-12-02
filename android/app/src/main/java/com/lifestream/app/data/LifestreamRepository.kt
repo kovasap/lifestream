@@ -40,6 +40,10 @@ class LifestreamRepository(private val appContext: Context) {
         get() = prefs.getInt(KEY_SHEET_ROW_COUNT, 1)
         set(value) = prefs.edit().putInt(KEY_SHEET_ROW_COUNT, value).apply()
 
+    var lastSyncMillis: Long
+        get() = prefs.getLong(KEY_LAST_SYNC_MILLIS, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_SYNC_MILLIS, value).apply()
+
     var hideCompleted: Boolean
         get() = prefs.getBoolean(KEY_HIDE_COMPLETED, false)
         set(value) {
@@ -101,13 +105,25 @@ class LifestreamRepository(private val appContext: Context) {
         broadcastEntriesUpdated()
     }
 
-    fun toggleTaskCompleted(entryId: String, forceCompleted: Boolean? = null): Entry? {
+    fun toggleTaskCompleted(
+        entryId: String,
+        forceCompleted: Boolean? = null,
+        occurrenceDate: String? = null
+    ): Entry? {
         val now = Instant.now().toString()
         var updatedEntry: Entry? = null
         val updatedList = loadCachedEntries().map { e ->
             if (e.id == entryId && e.type == EntryType.TASK) {
-                val nextDone = forceCompleted ?: !e.completed
-                e.copy(completed = nextDone, updatedAt = now).also { updatedEntry = it }
+                if (e.isRecurringTask()) {
+                    val d = Entry.normalizeDate(occurrenceDate) ?: java.time.LocalDate.now().toString()
+                    val wasDone = e.completedDates.contains(d)
+                    val nextDone = forceCompleted ?: !wasDone
+                    val nextDates = if (nextDone) e.completedDates + d else e.completedDates - d
+                    e.copy(completedDates = nextDates, updatedAt = now).also { updatedEntry = it }
+                } else {
+                    val nextDone = forceCompleted ?: !e.completed
+                    e.copy(completed = nextDone, updatedAt = now).also { updatedEntry = it }
+                }
             } else {
                 e
             }
@@ -138,6 +154,7 @@ class LifestreamRepository(private val appContext: Context) {
         spreadsheetId = loaded.spreadsheetId
         sheetTitle = loaded.sheetTitle
         sheetRowCount = loaded.rowCount
+        lastSyncMillis = System.currentTimeMillis()
         saveCachedEntries(loaded.entries)
         return loaded
     }
@@ -157,6 +174,7 @@ class LifestreamRepository(private val appContext: Context) {
             prevRowCount = sheetRowCount
         )
         sheetRowCount = newRowCount
+        lastSyncMillis = System.currentTimeMillis()
         return newRowCount
     }
 
@@ -194,6 +212,7 @@ class LifestreamRepository(private val appContext: Context) {
         private const val KEY_SPREADSHEET_ID = "spreadsheet_id"
         private const val KEY_SHEET_TITLE = "sheet_title"
         private const val KEY_SHEET_ROW_COUNT = "sheet_row_count"
+        private const val KEY_LAST_SYNC_MILLIS = "last_sync_millis"
         private const val KEY_ENTRIES_JSON = "entries_json"
         private const val KEY_HIDE_COMPLETED = "hide_completed"
         private const val KEY_EVENT_LEAD_MINUTES = "event_lead_minutes"

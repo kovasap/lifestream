@@ -112,19 +112,26 @@
 (defn ^:export init []
   (let [prefs (storage/load-prefs)
         client-id (storage/load-client-id)
-        android? (android/android-mode?)]
-    (when (nil? @state)
+        tag-mru (storage/load-tag-mru)
+        android? (android/android-mode?)
+        fresh-boot? (nil? @state)]
+    (when fresh-boot?
       (reset! state (actions/initial-state
                      {:client-id client-id
                       :hide-completed? (:hide-completed? prefs)
-                      :android-mode? android?})))
+                      :android-mode? android?
+                      :tag-mru tag-mru})))
     (r/set-dispatch! dispatch!)
     (add-watch state ::render
                (fn [_ _ old-state new-state]
                  (when (not= old-state new-state)
                    (render!))))
     (install-global-listeners!)
-    (when android?
-      (android/install-js-receiver! dispatch!)
-      (android/request-initial-state!))
+    (if android?
+      (do
+        (android/install-js-receiver! dispatch!)
+        (android/request-initial-state!))
+      (when fresh-boot?
+        (when-let [saved-session (storage/load-session)]
+          (dispatch! [[:auth/restore-session saved-session]]))))
     (render!)))

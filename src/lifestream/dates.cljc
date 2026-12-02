@@ -78,6 +78,28 @@
 (defn valid-date? [s]
   (boolean (parse-date s)))
 
+(defn normalize-date
+  "Accepts 'YYYY-MM-DD', 'YYYY/MM/DD', or 'M/D/YYYY' and returns canonical 'YYYY-MM-DD', or nil."
+  [s]
+  (when (string? s)
+    (let [trimmed (str/trim s)]
+      (cond
+        (valid-date? trimmed) trimmed
+
+        :else
+        (or (when-let [[_ ys ms ds] (re-matches #"^(\d{4})/(\d{1,2})/(\d{1,2})$" trimmed)]
+              (let [cand (str ys "-" (pad2 (parse-int ms)) "-" (pad2 (parse-int ds)))]
+                (when (valid-date? cand) cand)))
+            (when-let [[_ ms ds ys] (re-matches #"^(\d{1,2})/(\d{1,2})/(\d{4})$" trimmed)]
+              (let [cand (str ys "-" (pad2 (parse-int ms)) "-" (pad2 (parse-int ds)))]
+                (when (valid-date? cand) cand))))))))
+
+(defn days-in-month [year month]
+  (let [next-y (if (= month 12) (inc year) year)
+        next-m (if (= month 12) 1 (inc month))]
+    (- (days-from-civil next-y next-m 1)
+       (days-from-civil year month 1))))
+
 (defn format-date [{:keys [year month day]}]
   (str (pad4 year) "-" (pad2 month) "-" (pad2 day)))
 
@@ -187,3 +209,45 @@
             (str (pad2 (.getHour t)) ":" (pad2 (.getMinute t))))
      :cljs (let [d (js/Date.)]
              (str (pad2 (.getHours d)) ":" (pad2 (.getMinutes d))))))
+
+(def recurrence-options
+  ["" "daily" "weekdays" "weekly" "monthly" "yearly"])
+
+(def recurrence-labels
+  {"" "Does not repeat"
+   "daily" "Daily"
+   "weekdays" "Weekdays"
+   "weekly" "Weekly"
+   "monthly" "Monthly"
+   "yearly" "Yearly"})
+
+(defn normalize-recurrence [r]
+  (let [s (if (string? r) (str/lower-case (str/trim r)) "")]
+    (if (contains? #{"daily" "weekdays" "weekly" "monthly" "yearly"} s)
+      s
+      "")))
+
+(defn recurrence-matches?
+  "Returns true if an entry starting on `start-iso` with `recurrence` occurs on `target-iso`."
+  [start-iso recurrence target-iso]
+  (let [rec (normalize-recurrence recurrence)]
+    (cond
+      (or (not (valid-date? start-iso)) (not (valid-date? target-iso)))
+      false
+
+      (str/blank? rec)
+      (= start-iso target-iso)
+
+      (neg? (compare target-iso start-iso))
+      false
+
+      :else
+      (let [{sy :year sm :month sd :day} (parse-date start-iso)
+            {ty :year tm :month td :day} (parse-date target-iso)]
+        (case rec
+          "daily" true
+          "weekdays" (contains? #{1 2 3 4 5} (weekday-index target-iso))
+          "weekly" (= (weekday-index start-iso) (weekday-index target-iso))
+          "monthly" (= td (min sd (days-in-month ty tm)))
+          "yearly" (and (= sm tm) (= td (min sd (days-in-month ty tm))))
+          false)))))

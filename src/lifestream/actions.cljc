@@ -5,7 +5,7 @@
 
 (defn initial-state
   ([] (initial-state {}))
-  ([{:keys [today client-id hide-completed? android-mode?]}]
+  ([{:keys [today client-id hide-completed? android-mode? tag-mru]}]
    {:today (or today (dates/today-iso))
     :android-mode? (boolean android-mode?)
     ;; Auth & storage
@@ -25,17 +25,27 @@
     :dirty? false
     ;; Data
     :entries []
-    ;; Feed view
+    ;; Feed view & filters
     :window-before 14
     :window-after 14
     :hide-completed? (boolean hide-completed?)
+    :active-tags #{}
+    :tag-filter-open? false
+    :tag-mru (or tag-mru {})
     ;; Editing & creation
     :editing-id nil
-    :composer nil               ;; nil | {:date :type :time :text :mode}
-    ;; Drag & drop (cross-day move & observation reordering)
+    :editing-occ-key nil
+    :entry-tag-input ""
+    :composer nil               ;; nil | {:date :type :time :text :tags :tag-input :recurrence :mode}
+    ;; Drag & drop (cross-day move & within-day reordering)
     :dragging-id nil
     :drag-over-id nil
     :drag-over-date nil
+    ;; Ephemeral animations
+    :animating-completed #{}    ;; set of occurrence-keys
+    :animating-moved #{}        ;; set of entry ids
+    ;; Google Tasks import modal
+    :tasks-import nil
     ;; Undo & notifications
     :last-deleted nil
     :last-moved nil
@@ -45,6 +55,15 @@
   (if (:dirty? state)
     [[:effect/sync-entries {:immediate? true}]]
     []))
+
+(defn- bump-tag-mru [state tag now]
+  (let [next-mru (assoc (or (:tag-mru state) {}) tag now)]
+    [(assoc state :tag-mru next-mru)
+     [:effect/save-tag-mru next-mru]]))
+
+(defn- pick-default-task-list-id [lists]
+  (or (some #(when (= "reminders" (str/lower-case (str/trim (or (:title %) "")))) (:id %)) lists)
+      (:id (first lists))))
 
 (defn plan-action
   "Pure state transition function: takes [state action] and returns {:state new-state :effects [...]}.
@@ -85,11 +104,17 @@
            :effects [[:effect/google-sign-in {:client-id cid :prompt ""}]]}))
 
       :auth/google-token-received
-      (let [[{:keys [access-token email expires-at]}] args
+      (let [[{:keys [access-token email expires-at silent?]}] args
             already-loaded? (and (= (:storage-mode state) :google)
-                                 (some? (:spreadsheet-id state)))]
+                                 (some? (:spreadsheet-id state)))
+            session-effect [:effect/save-session
+                            {:storage-mode :google
+                             :access-token access-token
+                             :expires-at expires-at
+                             :spreadsheet-id (:spreadsheet-id state)
+                             :sheet-title (:sheet-title state)
+                             :sheet-row-count (:sheet-row-count state)}]]
         (if already-loaded?
-          ;; Re-authorized after token expiration: keep local state and retry sync!
           {:state (assoc state
                          :access-token access-token
                          :token-expires-at expires-at
@@ -98,7 +123,12 @@
                          :auth-status :ready
                          :auth-error nil
                          :sync-error nil)
-           :effects [[:effect/sync-entries {:immediate? true}]]}
+           :effects [session-effect
+                     (if (:dirty? state)
+                       [:effect/sync-entries {:immediate? true}]
+                       [:effect/load-or-create-sheet {:access-token access-token
+                                                      :spreadsheet-id (:spreadsheet-id state)
+                                                      :silent? (boolean silent?)}])]}
           {:state (assoc state
                          :storage-mode :google
                          :auth-status :loading-sheet
@@ -107,7 +137,61 @@
                          :token-expires-at expires-at
                          :token-expired? false
                          :user-email email)
-           :effects [[:effect/load-or-create-sheet {:access-token access-token}]]}))
+           :effects [session-effect
+                     [:effect/load-or-create-sheet {:access-token access-token}]]}))
+
+      :auth/restore-session
+      (let [[{:keys [storage-mode access-token expires-at token-valid?
+                     spreadsheet-id sheet-title sheet-row-count cached-entries]}] args]
+        (cond
+          (= storage-mode :demo)
+          {:state (assoc state
+                         :storage-mode :demo
+                         :auth-status :ready
+                         :sync-status :synced)
+           :effects [[:effect/load-demo-entries {:today (:today state)}]]}
+
+          (= storage-mode :google)
+          (let [entries (if (seq cached-entries) (model/sort-entries cached-entries) [])
+                has-cache? (or (some? spreadsheet-id) (seq entries))
+                base-state (assoc state
+                                  :storage-mode :google
+                                  :auth-status (if (or token-valid? has-cache?) :ready :loading-sheet)
+                                  :access-token (when token-valid? access-token)
+                                  :token-expires-at (when token-valid? expires-at)
+                                  :token-expired? (not token-valid?)
+                                  :spreadsheet-id spreadsheet-id
+                                  :sheet-title (or sheet-title "Entries")
+                                  :sheet-row-count (or sheet-row-count (inc (count entries)))
+                                  :entries entries
+                                  :sync-status (if token-valid? :saving :idle))]
+            (cond
+              token-valid?
+              {:state base-state
+               :effects [[:effect/scroll-to-today {:behavior "auto"}]
+                         [:effect/load-or-create-sheet {:access-token access-token
+                                                        :spreadsheet-id spreadsheet-id
+                                                        :silent? has-cache?}]]}
+
+              (not (str/blank? (:google-client-id state)))
+              {:state (assoc base-state :sync-status :idle)
+               :effects [[:effect/scroll-to-today {:behavior "auto"}]
+                         [:effect/google-silent-refresh {:client-id (:google-client-id state)}]]}
+
+              :else
+              {:state (assoc base-state :auth-status :signed-out)
+               :effects []}))
+
+          :else
+          {:state state :effects []}))
+
+      :auth/silent-refresh-failed
+      {:state (assoc state
+                     :token-expired? true
+                     :sync-status (if (= (:auth-status state) :ready) :error :idle)
+                     :sync-error (when (= (:auth-status state) :ready)
+                                   "Session expired — click Re-sign in to sync."))
+       :effects []}
 
       :auth/google-error
       (let [[message] args]
@@ -123,7 +207,8 @@
                      :auth-error nil
                      :sync-status :synced
                      :sync-error nil)
-       :effects [(if (:android-mode? state)
+       :effects [[:effect/save-session {:storage-mode :demo}]
+                 (if (:android-mode? state)
                    [:effect/android-enter-demo]
                    [:effect/load-demo-entries {:today (:today state)}])]}
 
@@ -138,12 +223,14 @@
       {:state (assoc (initial-state {:today (:today state)
                                      :client-id (:google-client-id state)
                                      :hide-completed? (:hide-completed? state)
-                                     :android-mode? (:android-mode? state)})
+                                     :android-mode? (:android-mode? state)
+                                     :tag-mru (:tag-mru state)})
                      :auth-status :signed-out)
-       :effects (cond
-                  (:android-mode? state) [[:effect/android-sign-out]]
-                  (:access-token state) [[:effect/google-revoke-token (:access-token state)]]
-                  :else [])}
+       :effects (into [[:effect/clear-session]]
+                      (cond
+                        (:android-mode? state) [[:effect/android-sign-out]]
+                        (:access-token state) [[:effect/google-revoke-token (:access-token state)]]
+                        :else []))}
 
       :android/open-settings
       {:state state
@@ -175,18 +262,27 @@
 
       ;; --- Google Sheet Lifecycle ---
       :sheet/loaded
-      (let [[{:keys [spreadsheet-id sheet-title entries row-count created?]}] args]
+      (let [[{:keys [spreadsheet-id sheet-title entries row-count created? silent?]}] args
+            sorted (model/sort-entries entries)]
         {:state (cond-> (assoc state
                                :auth-status :ready
                                :spreadsheet-id spreadsheet-id
                                :sheet-title (or sheet-title "Entries")
-                               :entries (model/sort-entries entries)
-                               :sheet-row-count (or row-count (inc (count entries)))
+                               :entries sorted
+                               :sheet-row-count (or row-count (inc (count sorted)))
                                :sync-status :synced
                                :sync-error nil
                                :dirty? false)
                   created? (assoc :toast {:message "Created new \"Lifestream\" Google Sheet"}))
-         :effects [[:effect/scroll-to-today {:behavior "auto"}]]})
+         :effects (cond-> [[:effect/save-session
+                            {:storage-mode :google
+                             :access-token (:access-token state)
+                             :expires-at (:token-expires-at state)
+                             :spreadsheet-id spreadsheet-id
+                             :sheet-title (or sheet-title "Entries")
+                             :sheet-row-count (or row-count (inc (count sorted)))
+                             :cached-entries sorted}]]
+                    (not silent?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
 
       :sheet/refresh
       (cond
@@ -197,7 +293,8 @@
         (and (= (:storage-mode state) :google) (:access-token state))
         {:state (assoc state :sync-status :saving :sync-error nil)
          :effects [[:effect/load-or-create-sheet {:access-token (:access-token state)
-                                                  :spreadsheet-id (:spreadsheet-id state)}]]}
+                                                  :spreadsheet-id (:spreadsheet-id state)
+                                                  :silent? true}]]}
 
         :else
         {:state state :effects []})
@@ -207,10 +304,23 @@
        :effects []}
 
       :sheet/sync-succeeded
-      (let [[{:keys [row-count]}] args]
-        {:state (cond-> (assoc state :sync-status :synced :sync-error nil :dirty? false)
-                  row-count (assoc :sheet-row-count row-count))
-         :effects []})
+      (let [[{:keys [row-count]}] args
+            next-rc (or row-count (:sheet-row-count state))]
+        {:state (assoc state
+                       :sync-status :synced
+                       :sync-error nil
+                       :dirty? false
+                       :sheet-row-count next-rc)
+         :effects (if (= (:storage-mode state) :google)
+                    [[:effect/save-session
+                      {:storage-mode :google
+                       :access-token (:access-token state)
+                       :expires-at (:token-expires-at state)
+                       :spreadsheet-id (:spreadsheet-id state)
+                       :sheet-title (:sheet-title state)
+                       :sheet-row-count next-rc
+                       :cached-entries (:entries state)}]]
+                    [])})
 
       :sheet/sync-failed
       (let [[{:keys [message unauthorized?]}] args]
@@ -220,11 +330,37 @@
                        :token-expired? (boolean unauthorized?))
          :effects []})
 
-      ;; --- Feed View Controls ---
+      ;; --- Feed View Controls & Tag Filter ---
       :ui/toggle-hide-completed
       (let [next-val (not (:hide-completed? state))]
         {:state (assoc state :hide-completed? next-val)
          :effects [[:effect/save-prefs {:hide-completed? next-val}]]})
+
+      :ui/toggle-tag-filter-menu
+      {:state (update state :tag-filter-open? not)
+       :effects []}
+
+      :ui/close-tag-filter-menu
+      {:state (assoc state :tag-filter-open? false)
+       :effects []}
+
+      :ui/toggle-tag-filter
+      (let [[raw-tag] args
+            tag (model/normalize-tag raw-tag)]
+        (if-not tag
+          {:state state :effects []}
+          (let [active (:active-tags state)
+                adding? (not (contains? active tag))
+                next-active (if adding? (conj active tag) (disj active tag))
+                [next-state mru-eff] (if adding?
+                                       (bump-tag-mru state tag now)
+                                       [state nil])]
+            {:state (assoc next-state :active-tags next-active)
+             :effects (if mru-eff [mru-eff] [])})))
+
+      :ui/clear-tag-filter
+      {:state (assoc state :active-tags #{} :tag-filter-open? false)
+       :effects []}
 
       :ui/scroll-to-today
       {:state state
@@ -252,11 +388,9 @@
         {:state state :effects []})
 
       :ui/undo-complete-task
-      (let [[id] args]
+      (let [[id display-date] args]
         {:state (assoc state
-                       :entries (model/update-entry-by-id
-                                 (:entries state) id
-                                 #(assoc % :completed false :updated-at now))
+                       :entries (model/toggle-task-completion (:entries state) id display-date now)
                        :toast nil)
          :effects [[:effect/sync-entries {:immediate? true}]]})
 
@@ -272,21 +406,41 @@
          :effects [[:effect/sync-entries {:immediate? true}]]}
         {:state state :effects []})
 
+      ;; --- Animations ---
+      :anim/clear-completed
+      (let [[occ-key] args]
+        {:state (update state :animating-completed disj occ-key)
+         :effects []})
+
+      :anim/clear-moved
+      (let [[id] args]
+        {:state (update state :animating-moved disj id)
+         :effects []})
+
       ;; --- Entry Selection & Editing ---
       :entry/select
-      (let [[id] args]
-        (if (= (:editing-id state) id)
-          {:state state :effects []}
+      (let [[id occ-key] args
+            eff-occ (or occ-key id)]
+        (if (and (= (:editing-id state) id) (= (:editing-occ-key state) eff-occ))
+          {:state (assoc state :tag-filter-open? false) :effects []}
           {:state (assoc state
                          :editing-id id
+                         :editing-occ-key eff-occ
+                         :entry-tag-input ""
                          :composer nil
+                         :tag-filter-open? false
                          :dirty? false)
            :effects (flush-dirty-effects state)}))
 
       :entry/close-editor
-      (if (nil? (:editing-id state))
+      (if (and (nil? (:editing-id state)) (not (:tag-filter-open? state)))
         {:state state :effects []}
-        {:state (assoc state :editing-id nil :dirty? false)
+        {:state (assoc state
+                       :editing-id nil
+                       :editing-occ-key nil
+                       :entry-tag-input ""
+                       :tag-filter-open? false
+                       :dirty? false)
          :effects (flush-dirty-effects state)})
 
       :entry/editor-keydown
@@ -307,7 +461,10 @@
             entry (model/find-entry entries id)]
         (if-not entry
           {:state state :effects []}
-          (let [updated-entries
+          (let [date-changed? (and (= field :date)
+                                   (dates/valid-date? value)
+                                   (not= value (:date entry)))
+                updated-entries
                 (model/update-entry-by-id
                  entries id
                  (fn [e]
@@ -318,8 +475,8 @@
                      :date
                      (if (dates/valid-date? value)
                        (let [changed? (not= value (:date e))
-                             new-order (if (and changed? (not= (:type e) :event))
-                                         (model/next-order-for-day entries value (:type e))
+                             new-order (if changed?
+                                         (model/next-order-for-day entries value)
                                          (:order e))]
                          (assoc e :date value :order new-order :updated-at now))
                        e)
@@ -331,44 +488,88 @@
                      (let [new-type (model/normalize-type value)]
                        (if (= new-type (:type e))
                          e
-                         (let [new-order (if (= new-type :event)
-                                           0.0
-                                           (model/next-order-for-day entries (:date e) new-type))]
-                           (assoc e
-                                  :type new-type
-                                  :order new-order
-                                  :time (if (= new-type :event) (:time e) "")
-                                  :completed (if (= new-type :task) (boolean (:completed e)) false)
-                                  :updated-at now))))
+                         (assoc e
+                                :type new-type
+                                :time (if (= new-type :event) (:time e) "")
+                                :completed (if (= new-type :task) (boolean (:completed e)) false)
+                                :recurrence (if (= new-type :task) (or (:recurrence e) "") "")
+                                :completed-dates (if (= new-type :task) (or (:completed-dates e) #{}) #{})
+                                :updated-at now)))
+
+                     :recurrence
+                     (let [rec (dates/normalize-recurrence value)]
+                       (assoc e
+                              :recurrence rec
+                              :completed (if (str/blank? rec) (boolean (:completed e)) false)
+                              :completed-dates (if (str/blank? rec) #{} (or (:completed-dates e) #{}))
+                              :updated-at now))
 
                      :completed
                      (assoc e :completed (boolean value) :updated-at now)
 
                      e)))
                 text-edit? (= field :text)]
-            {:state (assoc state
-                           :entries (model/sort-entries updated-entries)
-                           :dirty? (if text-edit? true (:dirty? state)))
-             :effects [[:effect/sync-entries (if text-edit?
-                                               {:debounced? true}
-                                               {:immediate? true})]]})))
+            {:state (cond-> (assoc state
+                                   :entries (model/sort-entries updated-entries)
+                                   :dirty? (if text-edit? true (:dirty? state)))
+                      date-changed? (update :animating-moved conj id))
+             :effects (cond-> [[:effect/sync-entries (if text-edit?
+                                                       {:debounced? true}
+                                                       {:immediate? true})]]
+                        date-changed? (conj [:effect/clear-animation :moved id 650]))})))
+
+      :entry/set-tag-input
+      (let [[val] args]
+        {:state (assoc state :entry-tag-input (or val ""))
+         :effects []})
+
+      :entry/add-tag
+      (let [[id raw-tag] args
+            tag (model/normalize-tag raw-tag)
+            entry (model/find-entry (:entries state) id)]
+        (if (and entry tag)
+          (let [updated (model/update-entry-by-id
+                         (:entries state) id
+                         #(assoc % :tags (model/normalize-tags (conj (:tags %) tag)) :updated-at now))
+                [next-state mru-eff] (bump-tag-mru state tag now)]
+            {:state (assoc next-state :entries updated :entry-tag-input "")
+             :effects [mru-eff [:effect/sync-entries {:immediate? true}]]})
+          {:state (assoc state :entry-tag-input "") :effects []}))
+
+      :entry/tag-keydown
+      (let [[id key] args]
+        (if (= key "Enter")
+          (plan-action state [:entry/add-tag id (:entry-tag-input state)])
+          {:state state :effects []}))
+
+      :entry/remove-tag
+      (let [[id tag] args
+            updated (model/update-entry-by-id
+                     (:entries state) id
+                     #(assoc % :tags (vec (remove (fn [t] (= t tag)) (:tags %))) :updated-at now))]
+        {:state (assoc state :entries updated)
+         :effects [[:effect/sync-entries {:immediate? true}]]})
 
       :entry/toggle-task
-      (let [[id] args
+      (let [[id display-date] args
             entry (model/find-entry (:entries state) id)]
         (if (and entry (= (:type entry) :task))
-          (let [next-completed (not (:completed entry))
-                updated (model/update-entry-by-id
-                         (:entries state) id
-                         #(assoc % :completed next-completed :updated-at now))
-                hidden-toast (when (and next-completed
+          (let [d (or (dates/normalize-date display-date) (:date entry))
+                was-done? (model/completed-on-date? entry d)
+                now-done? (not was-done?)
+                occ-key (model/occurrence-key entry d)
+                updated (model/toggle-task-completion (:entries state) id d now)
+                hidden-toast (when (and now-done?
                                         (:hide-completed? state)
                                         (not= (:editing-id state) id))
                                {:message "Task completed (hidden)"
-                                :undo-task-id id})]
+                                :undo-task-id id
+                                :undo-task-date d})]
             {:state (cond-> (assoc state :entries updated)
+                      now-done? (update :animating-completed conj occ-key)
                       hidden-toast (assoc :toast hidden-toast))
-             :effects [[:effect/sync-entries {:immediate? true}]]})
+             :effects (cond-> [[:effect/sync-entries {:immediate? true}]]
+                        now-done? (conj [:effect/clear-animation :completed occ-key 420]))})
           {:state state :effects []}))
 
       :entry/delete
@@ -384,7 +585,7 @@
                          :toast {:message "Entry deleted" :undo-delete? true})
            :effects [[:effect/sync-entries {:immediate? true}]]}))
 
-      ;; --- Observation Ordering & Cross-Day Drag-and-Drop ---
+      ;; --- Observation Ordering & Universal Drag-and-Drop (Within-Day & Cross-Day) ---
       :entry/move-observation
       (let [[id direction] args
             updated (model/reorder-observation (:entries state) id direction now)]
@@ -427,17 +628,19 @@
                  (dates/valid-date? target-date)
                  (not= (:date dragged) target-date))
           (let [updated (model/move-entry-to-date (:entries state) dragged-id target-date now)]
-            {:state (assoc state
-                           :entries updated
-                           :dragging-id nil
-                           :drag-over-id nil
-                           :drag-over-date nil
-                           :last-moved {:id dragged-id
-                                        :from-date (:date dragged)
-                                        :from-order (:order dragged)}
-                           :toast {:message (str "Moved to " (dates/format-short-date target-date))
-                                   :undo-move? true})
-             :effects [[:effect/sync-entries {:immediate? true}]]})
+            {:state (-> state
+                        (assoc :entries updated
+                               :dragging-id nil
+                               :drag-over-id nil
+                               :drag-over-date nil
+                               :last-moved {:id dragged-id
+                                            :from-date (:date dragged)
+                                            :from-order (:order dragged)}
+                               :toast {:message (str "Moved to " (dates/format-short-date target-date))
+                                       :undo-move? true})
+                        (update :animating-moved conj dragged-id))
+             :effects [[:effect/sync-entries {:immediate? true}]
+                       [:effect/clear-animation :moved dragged-id 650]]})
           {:state (assoc state :dragging-id nil :drag-over-id nil :drag-over-date nil)
            :effects []}))
 
@@ -449,18 +652,13 @@
           (or (nil? dragged) (nil? target) (= (:id dragged) (:id target)))
           {:state state :effects []}
 
-          (and (= (:date dragged) (:date target))
-               (= (:type dragged) :observation)
-               (= (:type target) :observation))
+          (= (:date dragged) (:date target))
           {:state (assoc state :drag-over-id target-id :drag-over-date nil)
            :effects []}
 
-          (not= (:date dragged) (:date target))
-          {:state (assoc state :drag-over-date (:date target) :drag-over-id nil)
-           :effects []}
-
           :else
-          {:state state :effects []}))
+          {:state (assoc state :drag-over-date (:date target) :drag-over-id target-id)
+           :effects []}))
 
       :entry/drop
       (let [[target-id] args
@@ -476,14 +674,15 @@
                                :drag-over-id nil
                                :drag-over-date nil)
                   date-changed?
-                  (assoc :last-moved {:id dragged-id
-                                      :from-date (:date dragged)
-                                      :from-order (:order dragged)}
-                         :toast {:message (str "Moved to " (dates/format-short-date (:date target)))
-                                 :undo-move? true}))
-         :effects (if changed?
-                    [[:effect/sync-entries {:immediate? true}]]
-                    [])})
+                  (-> (assoc :last-moved {:id dragged-id
+                                          :from-date (:date dragged)
+                                          :from-order (:order dragged)}
+                             :toast {:message (str "Moved to " (dates/format-short-date (:date target)))
+                                     :undo-move? true})
+                      (update :animating-moved conj dragged-id)))
+         :effects (cond-> []
+                    changed? (conj [:effect/sync-entries {:immediate? true}])
+                    date-changed? (conj [:effect/clear-animation :moved dragged-id 650]))})
 
       :entry/drag-end
       {:state (assoc state :dragging-id nil :drag-over-id nil :drag-over-date nil)
@@ -496,11 +695,15 @@
             d (if (dates/valid-date? date) date (:today state))]
         {:state (assoc state
                        :editing-id nil
+                       :tag-filter-open? false
                        :dirty? false
                        :composer {:date d
                                   :type t
                                   :time (if (= t :event) "09:00" "")
                                   :text ""
+                                  :tags (vec (:active-tags state))
+                                  :tag-input ""
+                                  :recurrence ""
                                   :mode :inline})
          :effects (flush-dirty-effects state)})
 
@@ -509,11 +712,15 @@
             t (model/normalize-type (or entry-type :observation))]
         {:state (assoc state
                        :editing-id nil
+                       :tag-filter-open? false
                        :dirty? false
                        :composer {:date (:today state)
                                   :type t
                                   :time (if (= t :event) "09:00" "")
                                   :text ""
+                                  :tags (vec (:active-tags state))
+                                  :tag-input ""
+                                  :recurrence ""
                                   :mode :modal})
          :effects (flush-dirty-effects state)})
 
@@ -529,15 +736,43 @@
                                  :type t
                                  :time (if (= t :event)
                                          (if (str/blank? prev-time) "09:00" prev-time)
-                                         "")))
+                                         "")
+                                 :recurrence (if (= t :task) (or (get-in state [:composer :recurrence]) "") "")))
                   :date (if (dates/valid-date? value)
                           (assoc (:composer state) :date value)
                           (:composer state))
                   :time (assoc (:composer state) :time (or value ""))
                   :text (assoc (:composer state) :text (or value ""))
+                  :tag-input (assoc (:composer state) :tag-input (or value ""))
+                  :recurrence (assoc (:composer state) :recurrence (dates/normalize-recurrence value))
                   (:composer state))]
             {:state (assoc state :composer next-composer)
              :effects []})))
+
+      :composer/add-tag
+      (let [[raw-tag] args
+            tag (model/normalize-tag raw-tag)]
+        (if (and (:composer state) tag)
+          (let [[next-state mru-eff] (bump-tag-mru state tag now)]
+            {:state (-> next-state
+                        (update-in [:composer :tags] #(model/normalize-tags (conj (or % []) tag)))
+                        (assoc-in [:composer :tag-input] ""))
+             :effects [mru-eff]})
+          {:state (cond-> state (:composer state) (assoc-in [:composer :tag-input] ""))
+           :effects []}))
+
+      :composer/tag-keydown
+      (let [[key] args]
+        (if (= key "Enter")
+          (plan-action state [:composer/add-tag (get-in state [:composer :tag-input])])
+          {:state state :effects []}))
+
+      :composer/remove-tag
+      (let [[tag] args]
+        (if-not (:composer state)
+          {:state state :effects []}
+          {:state (update-in state [:composer :tags] (fn [ts] (vec (remove #(= % tag) ts))))
+           :effects []}))
 
       :composer/keydown
       (let [[key meta-or-ctrl? shift?] args
@@ -556,28 +791,116 @@
           {:state state :effects []}))
 
       :composer/submit
-      (let [{:keys [date type time text]} (:composer state)]
+      (let [{:keys [date type time text tags recurrence]} (:composer state)]
         (if (or (nil? (:composer state)) (str/blank? text))
           {:state state :effects []}
           (let [t (model/normalize-type type)
-                ord (if (= t :event)
-                      0.0
-                      (model/next-order-for-day (:entries state) date t))
+                ord (model/next-order-for-day (:entries state) date)
+                clean-tags (model/normalize-tags tags)
                 entry (model/make-entry {:type t
                                          :date date
                                          :time (if (= t :event) time "")
                                          :order ord
                                          :text (str/trim text)
+                                         :tags clean-tags
+                                         :recurrence (if (= t :task) recurrence "")
                                          :completed false
                                          :created-at now
-                                         :updated-at now})]
+                                         :updated-at now})
+                next-mru (reduce (fn [m tg] (assoc m tg now)) (or (:tag-mru state) {}) clean-tags)]
             {:state (assoc state
                            :entries (model/sort-entries (conj (:entries state) entry))
+                           :tag-mru next-mru
                            :composer nil)
-             :effects [[:effect/sync-entries {:immediate? true}]]})))
+             :effects (cond-> [[:effect/sync-entries {:immediate? true}]]
+                        (seq clean-tags) (conj [:effect/save-tag-mru next-mru]))})))
 
       :composer/cancel
       {:state (assoc state :composer nil)
+       :effects []}
+
+      ;; --- Google Tasks Import ---
+      :gtasks/open
+      {:state (assoc state
+                     :tag-filter-open? false
+                     :tasks-import {:status :loading-lists
+                                    :lists []
+                                    :selected-list-id nil
+                                    :include-completed? false
+                                    :tasks-token nil
+                                    :error nil
+                                    :result nil})
+       :effects [(if (:android-mode? state)
+                   [:effect/android-gtasks-load-lists]
+                   [:effect/gtasks-load-lists {:client-id (:google-client-id state)}])]}
+
+      :gtasks/lists-loaded
+      (let [[{:keys [lists tasks-token]}] args
+            default-id (pick-default-task-list-id lists)]
+        {:state (assoc state :tasks-import
+                       {:status :ready
+                        :lists (vec lists)
+                        :selected-list-id default-id
+                        :include-completed? (boolean (get-in state [:tasks-import :include-completed?]))
+                        :tasks-token tasks-token
+                        :error nil
+                        :result nil})
+         :effects []})
+
+      :gtasks/select-list
+      (let [[list-id] args]
+        {:state (assoc-in state [:tasks-import :selected-list-id] list-id)
+         :effects []})
+
+      :gtasks/toggle-include-completed
+      {:state (update-in state [:tasks-import :include-completed?] not)
+       :effects []}
+
+      :gtasks/run-import
+      (let [{:keys [selected-list-id lists include-completed? tasks-token]} (:tasks-import state)
+            list-name (:title (some #(when (= (:id %) selected-list-id) %) lists))]
+        (if (str/blank? selected-list-id)
+          {:state (assoc-in state [:tasks-import :error] "Please select a Google Tasks list.")
+           :effects []}
+          {:state (assoc-in state [:tasks-import :status] :importing)
+           :effects [(if (:android-mode? state)
+                       [:effect/android-gtasks-import {:list-id selected-list-id
+                                                       :list-name list-name
+                                                       :include-completed? include-completed?}]
+                       [:effect/gtasks-import {:tasks-token tasks-token
+                                               :list-id selected-list-id
+                                               :list-name list-name
+                                               :include-completed? include-completed?}])]}))
+
+      :gtasks/import-completed
+      (let [[{:keys [tasks list-name]}] args
+            converted (keep #(model/google-task->entry % {:today (:today state)
+                                                          :list-name list-name
+                                                          :now now})
+                            tasks)
+            {:keys [entries imported-count skipped-count]}
+            (model/merge-imported-tasks (:entries state) converted)
+            msg (str "Imported " imported-count " task" (when (not= imported-count 1) "s")
+                     (when (pos? skipped-count) (str " (" skipped-count " already imported)")))]
+        {:state (assoc state
+                       :entries entries
+                       :tasks-import nil
+                       :toast {:message msg})
+         :effects (if (pos? imported-count)
+                    [[:effect/sync-entries {:immediate? true}]]
+                    [])})
+
+      :gtasks/error
+      (let [[message] args]
+        {:state (if (:tasks-import state)
+                  (-> state
+                      (assoc-in [:tasks-import :status] :error)
+                      (assoc-in [:tasks-import :error] message))
+                  state)
+         :effects []})
+
+      :gtasks/close
+      {:state (assoc state :tasks-import nil)
        :effects []}
 
       ;; --- DOM Lifecycle Actions ---
@@ -596,11 +919,14 @@
         {:state state
          :effects [[:effect/register-today-node node]]})
 
-      ;; --- Event Modifier Pseudo-Actions (handled in dispatcher too) ---
+      ;; --- Event Modifier Pseudo-Actions ---
       :event/stop-propagation
       {:state state :effects []}
 
       :event/prevent-default
+      {:state state :effects []}
+
+      :event/set-drag-data
       {:state state :effects []}
 
       ;; Fallback

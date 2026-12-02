@@ -116,6 +116,28 @@
       (when (and (contains? prefs :hide-completed?) (android/available?))
         (android/set-hide-completed! (:hide-completed? prefs))))
 
+    :effect/save-tag-mru
+    (let [[mru] args]
+      (storage/save-tag-mru! mru))
+
+    :effect/save-session
+    (let [[session] args]
+      (storage/save-session! session))
+
+    :effect/clear-session
+    (storage/clear-session!)
+
+    :effect/clear-animation
+    (let [[kind key-or-id ms] args]
+      (js/setTimeout
+       (fn []
+         (dispatch! [[(case kind
+                        :completed :anim/clear-completed
+                        :moved :anim/clear-moved
+                        :anim/clear-moved)
+                      key-or-id]]))
+       (or ms 450)))
+
     :effect/android-sign-in
     (android/sign-in-with-google!)
 
@@ -138,6 +160,46 @@
 
     :effect/android-send-test-notifications
     (android/send-all-today-notifications!)
+
+    :effect/android-gtasks-load-lists
+    (android/gtasks-load-lists!)
+
+    :effect/android-gtasks-import
+    (let [[{:keys [list-id list-name include-completed?]}] args]
+      (android/gtasks-import! list-id list-name include-completed?))
+
+    :effect/google-silent-refresh
+    (let [[{:keys [client-id]}] args]
+      (google/silent-refresh!
+       {:client-id client-id
+        :on-success (fn [token-info]
+                      (dispatch! [[:auth/google-token-received token-info]]))
+        :on-error (fn [_]
+                    (dispatch! [[:auth/silent-refresh-failed]]))}))
+
+    :effect/gtasks-load-lists
+    (let [[{:keys [client-id]}] args]
+      (google/request-tasks-token!
+       {:client-id client-id
+        :on-success (fn [{:keys [access-token]}]
+                      (-> (google/fetch-task-lists! access-token)
+                          (.then (fn [lists]
+                                   (dispatch! [[:gtasks/lists-loaded {:lists lists
+                                                                      :tasks-token access-token}]])))
+                          (.catch (fn [err]
+                                    (dispatch! [[:gtasks/error (or (.-message err)
+                                                                   "Failed to load Google Task lists. Make sure Google Tasks API is enabled in Google Cloud Console.")]])))))
+        :on-error (fn [msg]
+                    (dispatch! [[:gtasks/error msg]]))}))
+
+    :effect/gtasks-import
+    (let [[{:keys [tasks-token list-id list-name include-completed?]}] args]
+      (-> (google/fetch-tasks-in-list! tasks-token list-id include-completed?)
+          (.then (fn [tasks]
+                   (dispatch! [[:gtasks/import-completed {:tasks tasks
+                                                          :list-name list-name}]])))
+          (.catch (fn [err]
+                    (dispatch! [[:gtasks/error (or (.-message err) "Failed to fetch tasks from Google Tasks.")]])))))
 
     :effect/load-demo-entries
     (let [[{:keys [today]}] args
@@ -162,12 +224,12 @@
       (google/revoke-token! token))
 
     :effect/load-or-create-sheet
-    (let [[{:keys [access-token spreadsheet-id]}] args]
-      (when-not spreadsheet-id
+    (let [[{:keys [access-token spreadsheet-id silent?]}] args]
+      (when (and (not spreadsheet-id) (not silent?))
         (swap! runtime assoc :initial-scroll-done? false :today-node nil))
       (-> (google/load-or-create-lifestream! access-token spreadsheet-id)
           (.then (fn [sheet-data]
-                   (dispatch! [[:sheet/loaded sheet-data]])))
+                   (dispatch! [[:sheet/loaded (assoc sheet-data :silent? (boolean silent?))]])))
           (.catch (fn [err]
                     (let [data (ex-data err)
                           msg (or (.-message err) "Could not load Lifestream spreadsheet.")]

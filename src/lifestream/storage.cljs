@@ -7,6 +7,8 @@
 (def ^:private client-id-key "lifestream.googleClientId")
 (def ^:private prefs-key "lifestream.prefs")
 (def ^:private demo-entries-key "lifestream.demoEntries")
+(def ^:private session-key "lifestream.session")
+(def ^:private tag-mru-key "lifestream.tagMru")
 
 (defn- ls-get [k]
   (try
@@ -17,6 +19,14 @@
   (try
     (.setItem js/window.localStorage k v)
     (catch :default _ nil)))
+
+(defn- ls-remove! [k]
+  (try
+    (.removeItem js/window.localStorage k)
+    (catch :default _ nil)))
+
+(def ^:private default-google-client-id
+  "478242383605-q5afpv46gntu230jlme2r1mbh12uq5tc.apps.googleusercontent.com")
 
 (defn- config-client-id []
   (when-let [cfg (gobj/get js/window "LIFESTREAM_CONFIG")]
@@ -29,7 +39,7 @@
     (cond
       (and (string? stored) (not (str/blank? stored))) (str/trim stored)
       (config-client-id) (config-client-id)
-      :else "")))
+      :else default-google-client-id)))
 
 (defn save-client-id! [client-id]
   (ls-set! client-id-key (or client-id "")))
@@ -44,6 +54,44 @@
 
 (defn save-prefs! [prefs]
   (ls-set! prefs-key (pr-str prefs)))
+
+(defn load-tag-mru []
+  (if-let [raw (ls-get tag-mru-key)]
+    (try
+      (let [parsed (edn/read-string raw)]
+        (if (map? parsed) parsed {}))
+      (catch :default _ {}))
+    {}))
+
+(defn save-tag-mru! [mru]
+  (ls-set! tag-mru-key (pr-str (or mru {}))))
+
+(defn load-session []
+  (when-let [raw (ls-get session-key)]
+    (try
+      (let [parsed (edn/read-string raw)]
+        (when (map? parsed)
+          (let [now (.now js/Date)
+                exp (:expires-at parsed)
+                token (:access-token parsed)
+                token-valid? (and (string? token)
+                                  (not (str/blank? token))
+                                  (number? exp)
+                                  (> (- exp now) 60000))
+                entries (when (sequential? (:cached-entries parsed))
+                          (mapv model/make-entry (:cached-entries parsed)))]
+            (assoc parsed
+                   :token-valid? token-valid?
+                   :cached-entries entries))))
+      (catch :default _ nil))))
+
+(defn save-session! [session-update]
+  (let [existing (or (load-session) {})
+        merged (merge (dissoc existing :token-valid?) session-update)]
+    (ls-set! session-key (pr-str merged))))
+
+(defn clear-session! []
+  (ls-remove! session-key))
 
 (defn load-demo-entries [today]
   (if-let [raw (ls-get demo-entries-key)]

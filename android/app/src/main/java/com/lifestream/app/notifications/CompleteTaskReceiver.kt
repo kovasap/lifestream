@@ -16,10 +16,11 @@ class CompleteTaskReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION_MARK_COMPLETE) return
         val entryId = intent.getStringExtra(EXTRA_ENTRY_ID) ?: return
+        val occurrenceDate = intent.getStringExtra(EXTRA_OCCURRENCE_DATE)
         val notifId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
 
         val repo = LifestreamRepository(context)
-        repo.toggleTaskCompleted(entryId, forceCompleted = true)
+        repo.toggleTaskCompleted(entryId, forceCompleted = true, occurrenceDate = occurrenceDate)
 
         if (notifId != -1) {
             NotificationManagerCompat.from(context).cancel(notifId)
@@ -29,6 +30,7 @@ class CompleteTaskReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_MARK_COMPLETE = "com.lifestream.app.ACTION_MARK_TASK_COMPLETE"
         const val EXTRA_ENTRY_ID = "entry_id"
+        const val EXTRA_OCCURRENCE_DATE = "occurrence_date"
         const val EXTRA_NOTIFICATION_ID = "notification_id"
     }
 }

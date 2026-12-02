@@ -30,6 +30,7 @@ import com.lifestream.app.data.AuthOutcome
 import com.lifestream.app.data.Entry
 import com.lifestream.app.data.GoogleApiException
 import com.lifestream.app.data.GoogleAuthManager
+import com.lifestream.app.data.GoogleSheetsClient
 import com.lifestream.app.data.LifestreamRepository
 import com.lifestream.app.data.ResolutionOutcome
 import com.lifestream.app.notifications.NotificationReceiver
@@ -50,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private var webReady = false
     private var pendingSelectEntryId: String? = null
     private var pendingOpenComposer = false
+    private var cachedTasksToken: String? = null
 
     private val authResolutionLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -58,6 +60,20 @@ class MainActivity : AppCompatActivity() {
             is ResolutionOutcome.Authorized -> loadSheetWithToken(parsed.accessToken)
             is ResolutionOutcome.Failed -> {
                 pushStateToWeb(authStatusOverride = "signed-out", authError = parsed.message)
+            }
+        }
+    }
+
+    private val tasksAuthResolutionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        when (val parsed = GoogleAuthManager.parseResolutionResult(this, result.resultCode, result.data)) {
+            is ResolutionOutcome.Authorized -> {
+                cachedTasksToken = parsed.accessToken
+                fetchGoogleTaskListsWithToken(parsed.accessToken)
+            }
+            is ResolutionOutcome.Failed -> {
+                pushTasksErrorToWeb(parsed.message)
             }
         }
     }
@@ -162,6 +178,22 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.registerReceiver(this, dataUpdatedReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         if (webReady) {
             pushStateToWeb(scrollToToday = false)
+        }
+        // Continuously keep Google Sheet fresh when returning to the app
+        if (repo.storageMode == "google" &&
+            System.currentTimeMillis() - repo.lastSyncMillis > 60_000L
+        ) {
+            scope.launch {
+                val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
+                if (token != null) {
+                    try {
+                        withContext(Dispatchers.IO) { repo.loadFromGoogle(token) }
+                        if (webReady) pushStateToWeb(scrollToToday = false)
+                    } catch (_: Exception) {
+                        // Ignore transient offline refresh failure on resume
+                    }
+                }
+            }
         }
     }
 
@@ -416,6 +448,85 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun sendAllTodayNotifications() {
             runOnUiThread { dispatchAllTodayNotifications() }
+        }
+
+        @JavascriptInterface
+        fun loadGoogleTaskLists() {
+            runOnUiThread { startGoogleTasksLoadLists() }
+        }
+
+        @JavascriptInterface
+        fun importGoogleTasks(listId: String, listName: String, includeCompleted: Boolean) {
+            runOnUiThread { runGoogleTasksImport(listId, listName, includeCompleted) }
+        }
+    }
+
+    private fun pushTasksErrorToWeb(message: String) {
+        val quoted = JSONObject.quote(message)
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.lifestreamBridge && window.lifestreamBridge.receiveTasksError($quoted);",
+                null
+            )
+        }
+    }
+
+    private fun startGoogleTasksLoadLists() {
+        scope.launch {
+            try {
+                when (val outcome = GoogleAuthManager.authorizeTasks(this@MainActivity)) {
+                    is AuthOutcome.Authorized -> {
+                        cachedTasksToken = outcome.accessToken
+                        fetchGoogleTaskListsWithToken(outcome.accessToken)
+                    }
+                    is AuthOutcome.NeedsResolution -> {
+                        val req = IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
+                        tasksAuthResolutionLauncher.launch(req)
+                    }
+                }
+            } catch (e: Exception) {
+                pushTasksErrorToWeb(GoogleAuthManager.formatAuthException(this@MainActivity, e))
+            }
+        }
+    }
+
+    private fun fetchGoogleTaskListsWithToken(token: String) {
+        scope.launch {
+            try {
+                val listsJson = withContext(Dispatchers.IO) {
+                    GoogleSheetsClient.fetchTaskListsJson(token)
+                }
+                val quoted = JSONObject.quote(listsJson)
+                webView.evaluateJavascript(
+                    "window.lifestreamBridge && window.lifestreamBridge.receiveTaskLists($quoted);",
+                    null
+                )
+            } catch (e: Exception) {
+                pushTasksErrorToWeb(e.message ?: "Failed to load Google Task lists.")
+            }
+        }
+    }
+
+    private fun runGoogleTasksImport(listId: String, listName: String, includeCompleted: Boolean) {
+        val token = cachedTasksToken
+        if (token.isNullOrBlank()) {
+            pushTasksErrorToWeb("Google Tasks authorization expired. Please retry.")
+            return
+        }
+        scope.launch {
+            try {
+                val tasksJson = withContext(Dispatchers.IO) {
+                    GoogleSheetsClient.fetchTasksInListJson(token, listId, includeCompleted)
+                }
+                val qTasks = JSONObject.quote(tasksJson)
+                val qName = JSONObject.quote(listName)
+                webView.evaluateJavascript(
+                    "window.lifestreamBridge && window.lifestreamBridge.receiveImportedTasks($qTasks, $qName);",
+                    null
+                )
+            } catch (e: Exception) {
+                pushTasksErrorToWeb(e.message ?: "Failed to import tasks from Google Tasks.")
+            }
         }
     }
 

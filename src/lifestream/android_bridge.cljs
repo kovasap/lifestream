@@ -27,6 +27,9 @@
 (defn open-settings! [] (call-native! "openSettings"))
 (defn set-hide-completed! [hide?] (call-native! "setHideCompleted" (boolean hide?)))
 (defn send-all-today-notifications! [] (call-native! "sendAllTodayNotifications"))
+(defn gtasks-load-lists! [] (call-native! "loadGoogleTaskLists"))
+(defn gtasks-import! [list-id list-name include-completed?]
+  (call-native! "importGoogleTasks" (str list-id) (str (or list-name "")) (boolean include-completed?)))
 
 (defn entries->json [entries]
   (.stringify
@@ -40,6 +43,9 @@
              "order" (or (:order e) 0.0)
              "text" (or (:text e) "")
              "completed" (boolean (:completed e))
+             "tags" (vec (or (:tags e) []))
+             "recurrence" (or (:recurrence e) "")
+             "completedDates" (vec (sort (or (:completed-dates e) #{})))
              "createdAt" (or (:created-at e) "")
              "updatedAt" (or (:updated-at e) "")})
           entries))))
@@ -56,6 +62,9 @@
     :order (get m "order")
     :text (get m "text")
     :completed (get m "completed")
+    :tags (get m "tags")
+    :recurrence (get m "recurrence")
+    :completed-dates (get m "completedDates")
     :created-at (get m "createdAt")
     :updated-at (get m "updatedAt")}))
 
@@ -105,6 +114,23 @@
               (fn [entry-id]
                 (when (and (string? entry-id) (not (str/blank? entry-id)))
                   (dispatch! [[:entry/select entry-id]]))))
+    (gobj/set receiver "receiveTaskLists"
+              (fn [json-str]
+                (try
+                  (let [lists (js->clj (.parse js/JSON json-str) :keywordize-keys true)]
+                    (dispatch! [[:gtasks/lists-loaded {:lists lists}]]))
+                  (catch :default e
+                    (dispatch! [[:gtasks/error (or (.-message e) "Failed to parse Google Task lists.")]])))))
+    (gobj/set receiver "receiveImportedTasks"
+              (fn [json-str list-name]
+                (try
+                  (let [tasks (js->clj (.parse js/JSON json-str) :keywordize-keys true)]
+                    (dispatch! [[:gtasks/import-completed {:tasks tasks :list-name list-name}]]))
+                  (catch :default e
+                    (dispatch! [[:gtasks/error (or (.-message e) "Failed to parse imported tasks.")]])))))
+    (gobj/set receiver "receiveTasksError"
+              (fn [msg]
+                (dispatch! [[:gtasks/error (or msg "Google Tasks import failed.")]])))
     (gobj/set receiver "scrollFocusedIntoView"
               (fn []
                 (when-let [el (.-activeElement js/document)]

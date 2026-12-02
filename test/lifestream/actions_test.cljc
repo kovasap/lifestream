@@ -35,12 +35,14 @@
     (is (true? (:hide-completed? s1)))
     (is (= [[:effect/save-prefs {:hide-completed? true}]] eff1))
 
-    (let [{s2 :state eff2 :effects} (actions/plan-action s1 [:entry/toggle-task "tk1"])]
+    (let [{s2 :state eff2 :effects} (actions/plan-action s1 [:entry/toggle-task "tk1" "2026-12-01"])]
       (is (true? (:completed (model/find-entry (:entries s2) "tk1"))))
       (is (= "tk1" (get-in s2 [:toast :undo-task-id])))
-      (is (= [[:effect/sync-entries {:immediate? true}]] eff2))
+      (is (contains? (:animating-completed s2) "tk1"))
+      (is (= [:effect/sync-entries {:immediate? true}] (first eff2)))
+      (is (= :effect/clear-animation (first (second eff2))))
 
-      (let [{s3 :state} (actions/plan-action s2 [:ui/undo-complete-task "tk1"])]
+      (let [{s3 :state} (actions/plan-action s2 [:ui/undo-complete-task "tk1" "2026-12-01"])]
         (is (false? (:completed (model/find-entry (:entries s3) "tk1"))))))))
 
 (deftest delete-and-undo-test
@@ -90,11 +92,44 @@
       (is (nil? (:dragging-id s3)))
       (is (nil? (:drag-over-date s3)))
       (is (true? (get-in s3 [:toast :undo-move?])))
-      (is (= [[:effect/sync-entries {:immediate? true}]] eff3))
+      (is (contains? (:animating-moved s3) "ev1"))
+      (is (= [:effect/sync-entries {:immediate? true}] (first eff3)))
+      (is (= :effect/clear-animation (first (second eff3))))
       (let [{s4 :state eff4 :effects} (actions/plan-action s3 [:ui/undo-move])]
         (is (= "2026-12-01" (:date (model/find-entry (:entries s4) "ev1"))))
         (is (nil? (:toast s4)))
         (is (= [[:effect/sync-entries {:immediate? true}]] eff4))))))
+
+(deftest tags-recurrence-session-and-gtasks-actions-test
+  (testing "adding tags updates MRU and filters"
+    (let [s0 (base-state)
+          {s1 :state} (actions/plan-action s0 [:entry/add-tag "tk1" "focus"])
+          {s2 :state} (actions/plan-action s1 [:ui/toggle-tag-filter "focus"])]
+      (is (= ["focus"] (:tags (model/find-entry (:entries s1) "tk1"))))
+      (is (contains? (:tag-mru s1) "focus"))
+      (is (contains? (:active-tags s2) "focus"))))
+
+  (testing "restoring valid Google session avoids re-signing in"
+    (let [s0 (actions/initial-state {:today "2026-12-01" :client-id "cid-1"})
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:auth/restore-session
+                                                             {:storage-mode :google
+                                                              :access-token "tok"
+                                                              :expires-at 9999999999999
+                                                              :token-valid? true
+                                                              :spreadsheet-id "sheet-1"
+                                                              :sheet-title "Entries"
+                                                              :cached-entries []}])]
+      (is (= :ready (:auth-status s1)))
+      (is (= :google (:storage-mode s1)))
+      (is (some #(= :effect/load-or-create-sheet (first %)) eff1))))
+
+  (testing "Google Tasks lists-loaded defaults to Reminders list"
+    (let [s0 (base-state)
+          {s1 :state} (actions/plan-action s0 [:gtasks/lists-loaded
+                                               {:lists [{:id "l1" :title "My Tasks"}
+                                                        {:id "l2" :title "Reminders"}]
+                                                :tasks-token "ttok"}])]
+      (is (= "l2" (get-in s1 [:tasks-import :selected-list-id]))))))
 
 (deftest google-auth-and-sheet-load-flow-test
   (let [s0 (actions/initial-state {:today "2026-12-01"})
@@ -108,7 +143,7 @@
                                                               {:access-token "tok123"
                                                                :email "user@example.com"}])]
         (is (= :loading-sheet (:auth-status s3)))
-        (is (= [[:effect/load-or-create-sheet {:access-token "tok123"}]] eff3))
+        (is (some #(= [:effect/load-or-create-sheet {:access-token "tok123"}] %) eff3))
         (let [{s4 :state eff4 :effects} (actions/plan-action s3 [:sheet/loaded
                                                                 {:spreadsheet-id "sheet-1"
                                                                  :sheet-title "Entries"
@@ -118,4 +153,4 @@
           (is (= :ready (:auth-status s4)))
           (is (= "sheet-1" (:spreadsheet-id s4)))
           (is (some? (:toast s4)))
-          (is (= [[:effect/scroll-to-today {:behavior "auto"}]] eff4)))))))
+          (is (some #(= [:effect/scroll-to-today {:behavior "auto"}] %) eff4)))))))

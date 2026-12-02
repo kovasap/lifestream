@@ -13,60 +13,48 @@ Lifestream is a tool to create, read, update, and delete (CRUD) life log entries
 
 ### Data Storage
 
-All life log entries are stored in a single Google sheets spreadsheet called "Lifestream".  When using any lifestream frontend the user will be prompted to log into their Google account.  Then the frontend will look for a spreadsheet with this name and load it.  Or create one if one doesn't exist.  
+All life log entries are stored in a single Google Sheets spreadsheet called "Lifestream". When using any Lifestream frontend, the user logs into their Google account and the frontend loads the spreadsheet named "Lifestream" or creates one if it does not exist.
 
-This sheet should have column-specific styling.  To be specific:
+The sheet uses column-specific styling:
 
- - the "text" column should be wider and wrap text
- - date fields should be formatted as dates 
- - the "type" field should have a dropdown menu where you can see the different type options (data validation)
+- The `text` column is wide and wraps text.
+- The `date` column is formatted as dates (`yyyy-mm-dd`).
+- The `type` and `recurrence` columns include dropdown data validation.
+- The header row is frozen and styled, `time` is formatted as time, `completed` is centered, and metadata columns are muted.
 
-Do other styling as appropriate.
-
-The fields should also be ordered like:
-
-1. Date
-2. text
-3. completed
-4. other fields 
-
-Fields that a user may care about viewing / editing should be placed first in the sheet.
+Columns are ordered with user-facing fields first: `date`, `text`, `completed`, `type`, `time`, `tags`, `recurrence`, `completed_dates`, `order`, `id`, `created_at`, `updated_at`.
 
 ### Import from Google Tasks
 
-Add functionality to import tasks from a specific google tasks list (reminders by default) into the spreadsheet.
+Lifestream imports tasks from a chosen Google Tasks list (defaulting to "Reminders") directly into the spreadsheet, deduplicating previously imported tasks automatically.
 
 ### Web App
 
-The web app should be coded in cljs using replicant as the data model, like https://github.com/kovasap/yatg.  It should be a pure static website with no backend (it should talk directly to the google sheet to get data).
+The web app is written in ClojureScript using Replicant as the data-driven rendering model (similar to https://github.com/kovasap/yatg). It is a pure static website with no backend that talks directly to the Google Sheet.
 
-It should show a single vertical scrolling feed like the Google calendar "schedule" feature with life log entries being laid out across all time.  The current day should be shown in the center.  
+It displays a single vertical scrolling feed like the Google Calendar "schedule" view, laying out life log entries across all time with the current day centered.
 
-Clicking on an entry should allow you to edit or delete it.  It should get bigger in the UI when you do this and a cursor should appear letting you start typing with one click.  
+Clicking an entry expands it in place and focuses a cursor so you can start typing with one click, edit its fields, or delete it.
 
-You should be able to click and drag entries to move them to different dates.
+You can click and drag entries across days to reschedule them, or drag entries within a single day to reorder them.
 
-Tasks should have a checkbox on them that lets you easily mark them as completed.
+Tasks have a checkbox to mark them completed, and recurring tasks (daily, weekdays, weekly, monthly, yearly) appear on every day they recur with per-day completion tracking.
 
-There should be a toggle on the screen to let you hide completed tasks.
+A toggle in the header hides completed tasks. Checking off a task or moving an entry between days plays a brief transition animation.
 
-TODO add support for recurring tasks.  These should behave like those in google tasks / calendar.  They should always be visible on every day that they recur.
+Entries support multiple custom string tags, and the feed can be filtered by tag; both the filter menu and entry tag dropdowns sort tags by most recently used.
 
-TODO add brief but stylish animations when a task is checked off, and when any entry is moved from one day to another.
-
-TODO when dragging / dropping entries, they should re-order themselves on a specific day when the user is dragging within a single day.
-
-TODO when refreshing the page you shouldn't need to sign in again.
+Your sign-in session is persisted across page refreshes so you do not need to sign in again on reload.
 
 ### Android App
 
-There should also be a companion android app.  This app should include a widget that can be placed on the home screen and interacted with like the Google calendar schedule widget.
+The companion Android app embeds the web app UI with larger touch-friendly controls and includes an interactive home screen Schedule widget modeled after the Google Calendar schedule widget.
 
-The app should send push notifications when new events are coming up.
+It sends notifications before upcoming events and daily notifications for all incomplete tasks due that day, with **Mark Complete** and **Reschedule** actions directly on each task notification.
 
-It should also send push notifications for all tasks that occur on that day.  These push notifications should include an option to mark the task as complete, like the google tasks app.
+Both the home screen widget and popup dialogs support Android dark mode automatically.
 
-When opening the app, you should see the same UI as the web app, but with larger buttons that are easier to interact with from a phone.
+The app and widget sync continuously with the Google Sheet in the background via WorkManager (every 15 minutes, on widget updates, on resume, and before daily task notifications) so new data arrives without opening the app manually.
 
 ## Running the Web App
 
@@ -94,7 +82,7 @@ This outputs a pure static site in `public/` (`index.html`, `config.js`, `css/st
 
 ### Google Sheets Setup
 
-1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Google Sheets API** and **Google Drive API**.
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable **Google Sheets API**, **Google Drive API**, and (for Google Tasks import) **Google Tasks API**.
 2. Under **Google Auth Platform → Audience** (OAuth consent screen), add your Google account as a **Test user** while the app is in Testing mode (or publish the app — Lifestream requests only the non-sensitive `https://www.googleapis.com/auth/drive.file` scope, which restricts access strictly to the `"Lifestream"` spreadsheet created by this app).
 3. Under **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** of type **Web application**.
 4. Add your app's origin (e.g., `http://localhost:8080` for local dev, or your deployed HTTPS origin) to **Authorized JavaScript origins**.
