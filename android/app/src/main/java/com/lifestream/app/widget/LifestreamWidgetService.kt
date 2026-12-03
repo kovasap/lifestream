@@ -49,9 +49,9 @@ private class ScheduleWidgetFactory(
         val hideCompleted = repo.hideCompleted
 
         val allEntries = repo.loadCachedEntries()
-        val recurringTasks = allEntries.filter { it.isRecurringTask() }
+        val recurringEntries = allEntries.filter { it.isRecurring() }
         val nonRecurringUpcoming = allEntries.filter { e ->
-            !e.isRecurringTask() &&
+            !e.isRecurring() &&
                 e.date >= todayIso &&
                 !(hideCompleted && e.type == EntryType.TASK && e.completed)
         }
@@ -63,8 +63,8 @@ private class ScheduleWidgetFactory(
                 .add(WidgetRow.EntryItem(e, e.date, e.completed))
         }
 
-        // Expand recurring tasks across the next 14 days (and any upcoming dates that have entries)
-        if (recurringTasks.isNotEmpty()) {
+        // Expand recurring tasks and recurring events across the next 14 days
+        if (recurringEntries.isNotEmpty()) {
             val candidateDates = linkedSetOf<String>()
             for (offset in 0L..14L) {
                 candidateDates.add(today.plusDays(offset).toString())
@@ -72,12 +72,12 @@ private class ScheduleWidgetFactory(
             candidateDates.addAll(dayBuckets.keys)
 
             for (dateIso in candidateDates) {
-                for (task in recurringTasks) {
-                    if (Entry.recurrenceMatches(task.date, task.recurrence, dateIso)) {
-                        val done = task.completedDates.contains(dateIso)
-                        if (!hideCompleted || !done) {
+                for (entry in recurringEntries) {
+                    if (Entry.recurrenceMatches(entry.date, entry.recurrence, dateIso)) {
+                        val done = entry.isCompletedOnDate(dateIso)
+                        if (entry.type != EntryType.TASK || !hideCompleted || !done) {
                             dayBuckets.getOrPut(dateIso) { mutableListOf() }
-                                .add(WidgetRow.EntryItem(task, dateIso, done))
+                                .add(WidgetRow.EntryItem(entry, dateIso, done))
                         }
                     }
                 }
@@ -171,7 +171,7 @@ private class ScheduleWidgetFactory(
 
                 val displayText = buildString {
                     append(entry.text.ifBlank { "(Empty)" })
-                    if (entry.isRecurringTask()) append(" ↻")
+                    if (entry.isRecurring()) append(" ↻")
                 }
                 rv.setTextViewText(R.id.widget_entry_text, displayText)
 

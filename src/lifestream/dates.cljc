@@ -211,21 +211,92 @@
              (str (pad2 (.getHours d)) ":" (pad2 (.getMinutes d))))))
 
 (def recurrence-options
-  ["" "daily" "weekdays" "weekly" "monthly" "yearly"])
+  ["" "daily" "weekdays" "weekly" "custom-days" "monthly" "yearly"])
 
 (def recurrence-labels
   {"" "Does not repeat"
    "daily" "Daily"
    "weekdays" "Weekdays"
    "weekly" "Weekly"
+   "custom-days" "Specific days…"
    "monthly" "Monthly"
    "yearly" "Yearly"})
 
+(def weekday-keys
+  ["sun" "mon" "tue" "wed" "thu" "fri" "sat"])
+
+(def weekday-display
+  [{:key "sun" :short "Sun" :letter "S" :long "Sunday"}
+   {:key "mon" :short "Mon" :letter "M" :long "Monday"}
+   {:key "tue" :short "Tue" :letter "T" :long "Tuesday"}
+   {:key "wed" :short "Wed" :letter "W" :long "Wednesday"}
+   {:key "thu" :short "Thu" :letter "T" :long "Thursday"}
+   {:key "fri" :short "Fri" :letter "F" :long "Friday"}
+   {:key "sat" :short "Sat" :letter "S" :long "Saturday"}])
+
+(def ^:private weekday-short-by-key
+  (into {} (map (juxt :key :short) weekday-display)))
+
+(def ^:private weekday-key-order
+  (into {} (map-indexed (fn [i k] [k i]) weekday-keys)))
+
+(defn weekday-key [iso]
+  (when-let [idx (weekday-index iso)]
+    (nth weekday-keys idx)))
+
+(defn custom-days-recurrence? [r]
+  (and (string? r) (str/starts-with? (str/lower-case (str/trim r)) "days:")))
+
+(defn parse-recurrence-days
+  "Extracts the set of weekday keys (e.g. #{\"mon\" \"tue\" \"thu\"}) from 'days:mon,tue,thu'."
+  [r]
+  (if-not (custom-days-recurrence? r)
+    #{}
+    (let [body (subs (str/lower-case (str/trim r)) 5)]
+      (->> (str/split body #",")
+           (map str/trim)
+           (filter #(contains? weekday-key-order %))
+           set))))
+
+(defn format-recurrence-days
+  "Formats a set/seq of weekday keys into canonical 'days:mon,tue,thu', or '' if empty."
+  [day-keys]
+  (let [valid (->> day-keys
+                   (map #(str/lower-case (str/trim (str %))))
+                   (filter #(contains? weekday-key-order %))
+                   distinct
+                   (sort-by weekday-key-order))]
+    (if (empty? valid)
+      ""
+      (str "days:" (str/join "," valid)))))
+
 (defn normalize-recurrence [r]
   (let [s (if (string? r) (str/lower-case (str/trim r)) "")]
-    (if (contains? #{"daily" "weekdays" "weekly" "monthly" "yearly"} s)
-      s
-      "")))
+    (cond
+      (contains? #{"daily" "weekdays" "weekly" "monthly" "yearly"} s) s
+      (str/starts-with? s "days:") (format-recurrence-days (parse-recurrence-days s))
+      :else "")))
+
+(defn recurrence-select-value
+  "Maps a stored recurrence value to the <select> dropdown option key."
+  [r]
+  (let [norm (normalize-recurrence r)]
+    (if (custom-days-recurrence? norm)
+      "custom-days"
+      norm)))
+
+(defn format-recurrence-label
+  "Returns a human-readable badge label for any recurrence rule."
+  [r]
+  (let [norm (normalize-recurrence r)]
+    (cond
+      (str/blank? norm) ""
+      (custom-days-recurrence? norm)
+      (->> (parse-recurrence-days norm)
+           (sort-by weekday-key-order)
+           (map weekday-short-by-key)
+           (str/join ", "))
+      :else (get recurrence-labels norm norm))))
 
 (defn recurrence-matches?
   "Returns true if an entry starting on `start-iso` with `recurrence` occurs on `target-iso`."
@@ -240,6 +311,9 @@
 
       (neg? (compare target-iso start-iso))
       false
+
+      (custom-days-recurrence? rec)
+      (contains? (parse-recurrence-days rec) (weekday-key target-iso))
 
       :else
       (let [{sy :year sm :month sd :day} (parse-date start-iso)

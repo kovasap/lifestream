@@ -113,6 +113,7 @@
   (let [prefs (storage/load-prefs)
         client-id (storage/load-client-id)
         tag-mru (storage/load-tag-mru)
+        tag-colors (storage/load-tag-colors)
         android? (android/android-mode?)
         fresh-boot? (nil? @state)]
     (when fresh-boot?
@@ -120,7 +121,8 @@
                      {:client-id client-id
                       :hide-completed? (:hide-completed? prefs)
                       :android-mode? android?
-                      :tag-mru tag-mru})))
+                      :tag-mru tag-mru
+                      :tag-colors tag-colors})))
     (r/set-dispatch! dispatch!)
     (add-watch state ::render
                (fn [_ _ old-state new-state]

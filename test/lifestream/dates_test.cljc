@@ -63,4 +63,13 @@
 
     ;; Yearly
     (is (true? (dates/recurrence-matches? "2026-12-01" "yearly" "2027-12-01")))
-    (is (false? (dates/recurrence-matches? "2026-12-01" "yearly" "2027-12-02")))))
+    (is (false? (dates/recurrence-matches? "2026-12-01" "yearly" "2027-12-02")))
+
+    ;; Specific days of week (Mon, Tue, Thu)
+    (is (= "days:mon,tue,thu" (dates/normalize-recurrence "days:thu, mon, tue, mon")))
+    (is (= "Mon, Tue, Thu" (dates/format-recurrence-label "days:mon,tue,thu")))
+    ;; 2026-12-01=Tue, 12-02=Wed, 12-03=Thu, 12-07=Mon
+    (is (true? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-01")))
+    (is (false? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-02")))
+    (is (true? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-03")))
+    (is (true? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-07")))))

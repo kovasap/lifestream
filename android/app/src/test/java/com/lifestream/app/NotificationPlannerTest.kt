@@ -69,11 +69,16 @@ class NotificationPlannerTest {
         val entries = listOf(
             Entry("e2", EntryType.EVENT, "2026-12-01", time = "17:00", text = "Dentist"),
             Entry("e1", EntryType.EVENT, "2026-12-01", time = "09:30", text = "Standup"),
+            Entry("e-rec", EntryType.EVENT, "2026-11-30", time = "11:00", text = "Mon/Tue/Thu Sync", recurrence = "days:mon,tue,thu"),
             Entry("e3", EntryType.EVENT, "2026-12-02", time = "12:00", text = "Lunch"),
             Entry("t1", EntryType.TASK, "2026-12-01", text = "Task")
         )
-        val todayEvents = NotificationPlanner.eventsForDate(entries, LocalDate.of(2026, 12, 1))
-        assertEquals(listOf("e1", "e2"), todayEvents.map { it.id })
+        // 2026-12-01 is Tuesday -> matches days:mon,tue,thu
+        val tueEvents = NotificationPlanner.eventsForDate(entries, LocalDate.of(2026, 12, 1))
+        assertEquals(listOf("e-rec", "e1", "e2"), tueEvents.map { it.id })
+        // 2026-12-02 is Wednesday -> does NOT match days:mon,tue,thu
+        val wedEvents = NotificationPlanner.eventsForDate(entries, LocalDate.of(2026, 12, 2))
+        assertEquals(listOf("e3"), wedEvents.map { it.id })
     }
 
     @Test

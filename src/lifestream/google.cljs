@@ -428,11 +428,12 @@
                         :title (or (:title item) "Untitled list")})
                      (or (:items res) []))))))
 
-(defn- fetch-tasks-page [tasks-token list-id include-completed? page-token acc]
+(defn- fetch-tasks-page [tasks-token list-id page-token acc]
+  ;; Always include completed/hidden instances so Lifestream can infer repeating schedules
+  ;; from past occurrences; `model/convert-google-tasks` filters by `include-completed?`.
   (let [base (str "https://tasks.googleapis.com/tasks/v1/lists/"
                   (js/encodeURIComponent list-id)
-                  "/tasks?maxResults=100&showCompleted=" (if include-completed? "true" "false")
-                  "&showHidden=" (if include-completed? "true" "false"))
+                  "/tasks?maxResults=100&showCompleted=true&showHidden=true")
         url (if (str/blank? page-token)
               base
               (str base "&pageToken=" (js/encodeURIComponent page-token)))]
@@ -442,8 +443,8 @@
                        next-acc (into acc items)
                        next-token (:nextPageToken res)]
                    (if (and (not (str/blank? next-token)) (< (count next-acc) 2000))
-                     (fetch-tasks-page tasks-token list-id include-completed? next-token next-acc)
+                     (fetch-tasks-page tasks-token list-id next-token next-acc)
                      next-acc)))))))
 
-(defn fetch-tasks-in-list! [tasks-token list-id include-completed?]
-  (fetch-tasks-page tasks-token list-id include-completed? nil []))
+(defn fetch-tasks-in-list! [tasks-token list-id _include-completed?]
+  (fetch-tasks-page tasks-token list-id nil []))

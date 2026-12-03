@@ -9,6 +9,7 @@
 (def ^:private demo-entries-key "lifestream.demoEntries")
 (def ^:private session-key "lifestream.session")
 (def ^:private tag-mru-key "lifestream.tagMru")
+(def ^:private tag-colors-key "lifestream.tagColors")
 
 (defn- ls-get [k]
   (try
@@ -65,6 +66,17 @@
 
 (defn save-tag-mru! [mru]
   (ls-set! tag-mru-key (pr-str (or mru {}))))
+
+(defn load-tag-colors []
+  (if-let [raw (ls-get tag-colors-key)]
+    (try
+      (let [parsed (edn/read-string raw)]
+        (if (map? parsed) parsed {}))
+      (catch :default _ {}))
+    {}))
+
+(defn save-tag-colors! [colors]
+  (ls-set! tag-colors-key (pr-str (or colors {}))))
 
 (defn load-session []
   (when-let [raw (ls-get session-key)]

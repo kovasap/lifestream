@@ -38,11 +38,11 @@ Clicking an entry expands it in place and focuses a cursor so you can start typi
 
 You can click and drag entries across days to reschedule them, or drag entries within a single day to reorder them.
 
-Tasks have a checkbox to mark them completed, and recurring tasks (daily, weekdays, weekly, monthly, yearly) appear on every day they recur with per-day completion tracking.
+Tasks have a checkbox to mark them completed. Both tasks and events can recur (daily, weekdays, weekly, specific days of the week, monthly, or yearly), appearing on every matching day with shared cadence edits and per-day task completion; observations do not recur.
 
 A toggle in the header hides completed tasks. Checking off a task or moving an entry between days plays a brief transition animation.
 
-Entries support multiple custom string tags, and the feed can be filtered by tag; both the filter menu and entry tag dropdowns sort tags by most recently used.
+Entries support multiple custom-colored string tags, and the feed can be filtered by tag; both the filter menu and entry tag dropdowns sort tags by most recently used.
 
 Your sign-in session is persisted across page refreshes so you do not need to sign in again on reload.
 

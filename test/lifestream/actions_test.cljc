@@ -101,13 +101,33 @@
         (is (= [[:effect/sync-entries {:immediate? true}]] eff4))))))
 
 (deftest tags-recurrence-session-and-gtasks-actions-test
-  (testing "adding tags updates MRU and filters"
+  (testing "adding tags updates MRU, cycles next available color, and filters"
     (let [s0 (base-state)
           {s1 :state} (actions/plan-action s0 [:entry/add-tag "tk1" "focus"])
-          {s2 :state} (actions/plan-action s1 [:ui/toggle-tag-filter "focus"])]
+          {s1b :state} (actions/plan-action s1 [:entry/add-tag "tk1" "health"])
+          {s2 :state} (actions/plan-action s1b [:ui/toggle-tag-filter "focus"])
+          {s3 :state eff3 :effects} (actions/plan-action s2 [:tag/set-color "focus" :purple])]
       (is (= ["focus"] (:tags (model/find-entry (:entries s1) "tk1"))))
+      (is (= :blue (get-in s1 [:tag-colors "focus"])))
+      (is (= :emerald (get-in s1b [:tag-colors "health"])))
       (is (contains? (:tag-mru s1) "focus"))
-      (is (contains? (:active-tags s2) "focus"))))
+      (is (contains? (:active-tags s2) "focus"))
+      (is (= :purple (get-in s3 [:tag-colors "focus"])))
+      (is (= [[:effect/save-tag-colors {"focus" :purple "health" :emerald}]] eff3))))
+
+  (testing "changing recurrence cadence and custom weekdays works for tasks & events, ignored on observations"
+    (let [s0 (base-state)
+          {s1 :state} (actions/plan-action s0 [:entry/set-recurrence-mode "tk1" "custom-days" "2026-12-01"])
+          {s2 :state} (actions/plan-action s1 [:entry/toggle-recurrence-day "tk1" "thu" "2026-12-01"])
+          {s3 :state} (actions/plan-action s2 [:entry/set-recurrence-mode "ev1" "weekly" "2026-12-01"])
+          {s4 :state} (actions/plan-action s3 [:entry/set-recurrence-mode "ob1" "daily" "2026-12-01"])]
+      (is (= "days:tue,thu" (:recurrence (model/find-entry (:entries s2) "tk1"))))
+      (is (= "weekly" (:recurrence (model/find-entry (:entries s3) "ev1"))))
+      (is (= "" (:recurrence (model/find-entry (:entries s4) "ob1"))))
+      ;; Turning off recurrence from a future occurrence keeps it on that date and clears recurrence
+      (let [{s5 :state} (actions/plan-action s2 [:entry/set-recurrence-mode "tk1" "" "2026-12-03"])]
+        (is (= "" (:recurrence (model/find-entry (:entries s5) "tk1"))))
+        (is (= "2026-12-03" (:date (model/find-entry (:entries s5) "tk1")))))))
 
   (testing "restoring valid Google session avoids re-signing in"
     (let [s0 (actions/initial-state {:today "2026-12-01" :client-id "cid-1"})

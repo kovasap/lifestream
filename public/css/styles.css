@@ -1479,6 +1479,212 @@ button, input, textarea {
 }
 
 /* ==========================================================================
+   Customizable Tag Colors (Light & Dark Mode) + Weekday Recurrence Picker
+   ========================================================================== */
+
+.tag-menu-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tag-menu-row-main {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tag-menu-row-main .tag-menu-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.tag-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--tag-dot-bg, var(--text-muted));
+}
+
+.tag-color-trigger {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--border-light);
+  background: var(--tag-dot-bg, var(--text-muted));
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.tag-color-trigger:hover,
+.tag-color-trigger.is-open {
+  transform: scale(1.12);
+  border-color: var(--text-primary);
+}
+
+.tag-color-palette {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  margin: 0 2px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+
+.palette-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  background: var(--tag-dot-bg, var(--text-muted));
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.palette-swatch:hover {
+  transform: scale(1.18);
+}
+.palette-swatch.is-current {
+  border-color: var(--text-primary);
+  box-shadow: 0 0 0 2px var(--bg-surface);
+}
+
+.tag-chip.is-editable {
+  padding: 2px 6px 2px 5px;
+  gap: 5px;
+  cursor: default;
+}
+
+.tag-swatch-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+  background: var(--tag-dot-bg, var(--text-muted));
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.12s ease;
+}
+.tag-swatch-dot:hover {
+  transform: scale(1.25);
+}
+
+.tag-remove-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 0.85rem;
+  line-height: 1;
+}
+.tag-remove-btn:hover {
+  opacity: 1;
+}
+
+.tag-remove-x {
+  opacity: 0.75;
+  margin-left: 2px;
+}
+
+/* 8-Color Tag Palette (Light Mode) */
+.tag-color-blue    { --tag-dot-bg: #2563eb; --tag-bg: #eff6ff; --tag-border: #bfdbfe; --tag-fg: #1d4ed8; }
+.tag-color-emerald { --tag-dot-bg: #059669; --tag-bg: #ecfdf5; --tag-border: #a7f3d0; --tag-fg: #047857; }
+.tag-color-amber   { --tag-dot-bg: #d97706; --tag-bg: #fffbeb; --tag-border: #fde68a; --tag-fg: #b45309; }
+.tag-color-rose    { --tag-dot-bg: #e11d48; --tag-bg: #fff1f2; --tag-border: #fecdd3; --tag-fg: #be123c; }
+.tag-color-purple  { --tag-dot-bg: #7c3aed; --tag-bg: #f5f3ff; --tag-border: #ddd6fe; --tag-fg: #6d28d9; }
+.tag-color-teal    { --tag-dot-bg: #0d9488; --tag-bg: #f0fdfa; --tag-border: #99f6e4; --tag-fg: #0f766e; }
+.tag-color-orange  { --tag-dot-bg: #ea580c; --tag-bg: #fff7ed; --tag-border: #fed7aa; --tag-fg: #c2410c; }
+.tag-color-slate   { --tag-dot-bg: #57534e; --tag-bg: #f5f5f4; --tag-border: #d6d3ce; --tag-fg: #44403c; }
+
+.tag-chip[class*="tag-color-"] {
+  background: var(--tag-bg);
+  border-color: var(--tag-border);
+  color: var(--tag-fg);
+}
+.tag-chip[class*="tag-color-"].is-active {
+  box-shadow: 0 0 0 1.5px var(--tag-dot-bg);
+}
+
+/* Weekday Recurrence Picker */
+.weekday-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.weekday-picker-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.weekday-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.weekday-pill {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-med);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.weekday-pill:hover {
+  border-color: var(--text-primary);
+  color: var(--text-primary);
+}
+.weekday-pill.is-selected {
+  background: var(--event-color);
+  border-color: var(--event-color);
+  color: #ffffff;
+}
+
+.is-android-app .weekday-pill {
+  width: 38px;
+  height: 38px;
+  font-size: 0.875rem;
+}
+
+.recurrence-badge.is-event {
+  background: var(--event-soft);
+  border-color: var(--event-border);
+  color: var(--event-color);
+}
+
+@media (prefers-color-scheme: dark) {
+  .tag-color-blue    { --tag-dot-bg: #60a5fa; --tag-bg: #172554; --tag-border: #1e3a8a; --tag-fg: #93c5fd; }
+  .tag-color-emerald { --tag-dot-bg: #34d399; --tag-bg: #064e3b; --tag-border: #065f46; --tag-fg: #6ee7b7; }
+  .tag-color-amber   { --tag-dot-bg: #fbbf24; --tag-bg: #451a03; --tag-border: #78350f; --tag-fg: #fcd34d; }
+  .tag-color-rose    { --tag-dot-bg: #fb7185; --tag-bg: #4c0519; --tag-border: #881337; --tag-fg: #fda4af; }
+  .tag-color-purple  { --tag-dot-bg: #a78bfa; --tag-bg: #2e1065; --tag-border: #4c1d95; --tag-fg: #c4b5fd; }
+  .tag-color-teal    { --tag-dot-bg: #2dd4bf; --tag-bg: #134e4a; --tag-border: #115e59; --tag-fg: #5eead4; }
+  .tag-color-orange  { --tag-dot-bg: #fb923c; --tag-bg: #431407; --tag-border: #7c2d12; --tag-fg: #fdba74; }
+  .tag-color-slate   { --tag-dot-bg: #a8a29e; --tag-bg: #292524; --tag-border: #44403c; --tag-fg: #d6d3d1; }
+
+  .weekday-pill.is-selected {
+    color: #121211;
+  }
+}
+
+/* ==========================================================================
    Tags, Tag Filter Dropdown, Recurrence Badges & Google Tasks Import
    ========================================================================== */
 

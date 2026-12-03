@@ -97,3 +97,38 @@
     (is (= "is-android-app" (:class (node-attrs demo-tree))))
     (is (= 1 (count (find-nodes demo-tree #(= :button.icon-btn.btn-android-settings (first %))))))
     (is (= 1 (count (find-nodes google-tree #(= :button.icon-btn.btn-android-settings (first %))))))))
+
+(deftest tags-no-hash-prefix-and-custom-color-test
+  (let [st (assoc (actions/initial-state {:today "2026-12-01" :tag-colors {"work" :purple}})
+                  :storage-mode :demo
+                  :auth-status :ready
+                  :window-before 0
+                  :window-after 0
+                  :entries [(model/make-entry {:id "e1" :type :event :date "2026-12-01" :time "10:00"
+                                               :tags ["work"] :recurrence "days:mon,tue,thu" :text "Sync"})])
+        tree (ui/root-view st)
+        tag-chips (find-nodes tree #(= :button.tag-chip (first %)))]
+    (is (= 1 (count tag-chips)))
+    (is (= "work" (last (first tag-chips))))
+    (is (some #(= "tag-color-purple" %) (:class (node-attrs (first tag-chips)))))))
+
+(deftest weekday-picker-shown-for-recurring-events-and-tasks-not-observations-test
+  (let [base (assoc (actions/initial-state {:today "2026-12-01"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0)
+        ev-st (assoc base
+                     :editing-id "e1"
+                     :entries [(model/make-entry {:id "e1" :type :event :date "2026-12-01"
+                                                  :recurrence "days:mon,thu" :text "Standup"})])
+        obs-st (assoc base
+                      :editing-id "o1"
+                      :entries [(model/make-entry {:id "o1" :type :observation :date "2026-12-01"
+                                                   :text "Just a note"})])
+        ev-tree (ui/root-view ev-st)
+        selected-opts (find-nodes ev-tree #(and (= :option (first %))
+                                                (true? (:selected (node-attrs %)))))]
+    (is (= 1 (count (find-nodes ev-tree #(= :div.weekday-picker (first %))))))
+    (is (= ["custom-days"] (mapv #(:value (node-attrs %)) selected-opts)))
+    (is (= 0 (count (find-nodes (ui/root-view obs-st) #(= :select.meta-input.recurrence-select (first %))))))))

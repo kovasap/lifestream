@@ -501,8 +501,10 @@ object GoogleSheetsClient {
         var pageToken: String? = null
         var pages = 0
         do {
+            // Always fetch completed/hidden instances so Lifestream can infer repeating cadences
+            // from occurrence history; filtering by includeCompleted happens in model.cljc.
             val base = "https://tasks.googleapis.com/tasks/v1/lists/${enc(listId)}/tasks" +
-                "?maxResults=100&showCompleted=$includeCompleted&showHidden=$includeCompleted"
+                "?maxResults=100&showCompleted=true&showHidden=true"
             val url = if (pageToken.isNullOrBlank()) base else "$base&pageToken=${enc(pageToken)}"
             val json = requestJson(tasksToken, url)
             val items = json.optJSONArray("items")

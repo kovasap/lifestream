@@ -9,6 +9,82 @@
    :observation "Observation"
    :task "Task"})
 
+(def tag-color-palette
+  [:blue :emerald :amber :rose :purple :teal :orange :slate])
+
+(def tag-color-labels
+  {:blue "Blue"
+   :emerald "Green"
+   :amber "Amber"
+   :rose "Rose"
+   :purple "Purple"
+   :teal "Teal"
+   :orange "Orange"
+   :slate "Slate"})
+
+(defn default-tag-color [tag]
+  (let [s (str (or tag ""))
+        h (reduce (fn [acc ch] (unchecked-add-int (unchecked-multiply-int 31 acc) (int ch)))
+                  7
+                  s)
+        idx (mod (if (neg? h) (- h) h) (count tag-color-palette))]
+    (nth tag-color-palette idx)))
+
+(defn normalize-tag-color [c]
+  (let [k (cond
+            (keyword? c) c
+            (string? c) (keyword (str/lower-case (str/trim c)))
+            :else nil)]
+    (when (contains? (set tag-color-palette) k) k)))
+
+(defn tag-color [tag tag-colors]
+  (or (normalize-tag-color (get tag-colors tag))
+      (default-tag-color tag)))
+
+(defn next-tag-color [tag tag-colors]
+  (let [curr (tag-color tag tag-colors)
+        idx (or (first (keep-indexed (fn [i c] (when (= c curr) i)) tag-color-palette)) 0)]
+    (nth tag-color-palette (mod (inc idx) (count tag-color-palette)))))
+
+(defn pick-next-available-tag-color
+  "Picks the next unused color in `tag-color-palette` across existing tags,
+   or wraps back to the least-used color (starting from the beginning of the palette)
+   once all colors have been used."
+  [entries tag-colors]
+  (let [existing-tags (->> (concat (keys tag-colors) (mapcat :tags entries))
+                           distinct)
+        counts (reduce (fn [acc t]
+                         (let [c (tag-color t tag-colors)]
+                           (update acc c (fnil inc 0))))
+                       {}
+                       existing-tags)
+        min-count (apply min (map #(get counts % 0) tag-color-palette))]
+    (first (filter #(= min-count (get counts % 0)) tag-color-palette))))
+
+(declare normalize-tag)
+
+(defn assign-tag-color-if-new
+  "If `tag` does not yet have an assigned color in `tag-colors`, assigns the next available color."
+  [entries tag-colors tag]
+  (let [t (normalize-tag tag)]
+    (if (or (nil? t) (normalize-tag-color (get tag-colors t)))
+      (or tag-colors {})
+      (assoc (or tag-colors {}) t (pick-next-available-tag-color entries tag-colors)))))
+
+(defn ensure-tag-colors
+  "Assigns sequential available colors to any tags in `entries` not yet present in `tag-colors`."
+  [entries tag-colors]
+  (let [all-tags (->> entries (mapcat :tags) distinct)]
+    (reduce (fn [colors t]
+              (if (normalize-tag-color (get colors t))
+                colors
+                (assoc colors t (pick-next-available-tag-color [] colors))))
+            (or tag-colors {})
+            all-tags)))
+
+(defn recurrence-supported? [entry-type]
+  (contains? #{:task :event} entry-type))
+
 ;; User-facing columns first, metadata columns last
 (def sheet-headers
   ["date" "text" "completed" "type" "time" "tags" "recurrence" "completed_dates"
@@ -90,7 +166,7 @@
   (let [t (normalize-type type)
         now (or created-at (dates/now-iso))
         safe-date (or (dates/normalize-date date) (dates/today-iso))
-        rec (if (= t :task) (dates/normalize-recurrence recurrence) "")]
+        rec (if (recurrence-supported? t) (dates/normalize-recurrence recurrence) "")]
     {:id (if (and (string? id) (not (str/blank? id))) id (new-id))
      :type t
      :date safe-date
@@ -106,6 +182,10 @@
      :created-at now
      :updated-at (or updated-at now)}))
 
+(defn recurring-entry? [e]
+  (and (recurrence-supported? (:type e))
+       (not (str/blank? (:recurrence e)))))
+
 (defn recurring-task? [e]
   (and (= :task (:type e))
        (not (str/blank? (:recurrence e)))))
@@ -117,7 +197,7 @@
     :else (boolean (:completed e))))
 
 (defn occurrence-key [e display-date]
-  (if (recurring-task? e)
+  (if (recurring-entry? e)
     (str (:id e) "@" display-date)
     (:id e)))
 
@@ -159,7 +239,7 @@
 
 (defn entry->row [e]
   (let [t (normalize-type (:type e))
-        rec (if (= t :task) (dates/normalize-recurrence (:recurrence e)) "")]
+        rec (if (recurrence-supported? t) (dates/normalize-recurrence (:recurrence e)) "")]
     [(str (:date e))
      (or (:text e) "")
      (if (and (= t :task) (str/blank? rec))
@@ -228,7 +308,7 @@
                        (str/blank? text-str)))
          (let [t (normalize-type type-str)
                now (dates/now-iso)
-               rec (if (= t :task) (dates/normalize-recurrence recurrence-str) "")]
+               rec (if (recurrence-supported? t) (dates/normalize-recurrence recurrence-str) "")]
            {:id (if (str/blank? id) (str "row-" row-idx "-" (new-id)) id)
             :type t
             :date (or (dates/normalize-date date-str) (dates/today-iso))
@@ -453,8 +533,8 @@
   "Builds the ordered chronological list of day models for the vertical schedule feed.
    Always includes [today - window-before .. today + window-after], plus any date across
    all time that has at least one visible entry (or an active inline composer).
-   Expands recurring tasks onto every matching day in the feed."
-  [entries {:keys [today window-before window-after hide-completed? editing-id
+   Expands recurring tasks and events onto every matching day in the feed."
+  [entries {:keys [today window-before window-after hide-completed? editing-id editing-occ-key
                    composer-date active-tags animating-completed]}]
   (let [wb (or window-before 14)
         wa (or window-after 14)
@@ -462,8 +542,8 @@
         end-date (dates/add-days today wa)
         window-dates (dates/date-range start-date end-date)
         tag-filtered (filter #(matches-tag-filter? % active-tags) entries)
-        non-recurring (remove recurring-task? tag-filtered)
-        recurring (vec (filter recurring-task? tag-filtered))
+        non-recurring (remove recurring-entry? tag-filtered)
+        recurring (vec (filter recurring-entry? tag-filtered))
         vis-non-rec (visible-entries non-recurring {:hide-completed? hide-completed?
                                                     :editing-id editing-id
                                                     :active-tags nil
@@ -485,7 +565,12 @@
                                        :virtual-occurrence? false))
                               (get by-date date []))
               rec-items (->> recurring
-                             (filter #(dates/recurrence-matches? (:date %) (:recurrence %) date))
+                             (filter (fn [e]
+                                       (or (dates/recurrence-matches? (:date e) (:recurrence e) date)
+                                           (= editing-occ-key (occurrence-key e date))
+                                           (and (= editing-id (:id e))
+                                                (nil? editing-occ-key)
+                                                (= date (:date e))))))
                              (map (fn [e]
                                     (let [occ-key (occurrence-key e date)
                                           done? (completed-on-date? e date)]
@@ -495,7 +580,8 @@
                                              :display-completed? done?
                                              :virtual-occurrence? (not= date (:date e))))))
                              (filter (fn [e]
-                                       (or (not hide-completed?)
+                                       (or (not= (:type e) :task)
+                                           (not hide-completed?)
                                            (not (:display-completed? e))
                                            (= (:id e) editing-id)
                                            (contains? animating-completed (:occurrence-key e))))))
@@ -522,11 +608,132 @@
       [[] nil nil]
       all-dates))))
 
-;; --- Google Tasks Import ---
+;; --- Google Tasks Import (with Recurrence Detection) ---
+
+(def ^:private rrule-day->key
+  {"SU" "sun" "MO" "mon" "TU" "tue" "WE" "wed" "TH" "thu" "FR" "fri" "SA" "sat"})
+
+(defn parse-rrule
+  "Parses an RFC 5545 RRULE string (e.g. 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,TH') into Lifestream recurrence."
+  [s]
+  (when (string? s)
+    (when-let [[_ body] (re-find #"(?i)RRULE:([^\r\n]+)" s)]
+      (let [parts (into {}
+                        (keep (fn [seg]
+                                (let [[k v] (str/split seg #"=" 2)]
+                                  (when (and k v)
+                                    [(str/upper-case (str/trim k)) (str/upper-case (str/trim v))])))
+                              (str/split body #";")))
+            freq (get parts "FREQ")
+            byday (get parts "BYDAY")]
+        (case freq
+          "DAILY" "daily"
+          "WEEKLY"
+          (if-not (str/blank? byday)
+            (let [days (->> (str/split byday #",")
+                            (keep #(get rrule-day->key (str/trim %)))
+                            set)]
+              (cond
+                (= days #{"mon" "tue" "wed" "thu" "fri"}) "weekdays"
+                (= (count days) 7) "daily"
+                (seq days) (dates/format-recurrence-days days)
+                :else "weekly"))
+            "weekly")
+          "MONTHLY" "monthly"
+          "YEARLY" "yearly"
+          nil)))))
+
+(defn- monthly-series? [recent]
+  (let [parsed (mapv dates/parse-date recent)
+        anchor-day (apply max (map :day parsed))]
+    (and (every? (fn [{:keys [year month day]}]
+                   (= day (min anchor-day (dates/days-in-month year month))))
+                 parsed)
+         (every? (fn [[{y1 :year m1 :month} {y2 :year m2 :month}]]
+                   (let [exp-y (if (= m1 12) (inc y1) y1)
+                         exp-m (if (= m1 12) 1 (inc m1))]
+                     (and (= y2 exp-y) (= m2 exp-m))))
+                 (map vector parsed (rest parsed))))))
+
+(defn- yearly-series? [recent]
+  (let [parsed (mapv dates/parse-date recent)
+        anchor-day (apply max (map :day parsed))
+        anchor-month (:month (first parsed))]
+    (and (every? (fn [{:keys [year month day]}]
+                   (and (= month anchor-month)
+                        (= day (min anchor-day (dates/days-in-month year month)))))
+                 parsed)
+         (every? (fn [[{y1 :year} {y2 :year}]] (= y2 (inc y1)))
+                 (map vector parsed (rest parsed))))))
+
+(defn- next-weekday-in-set [iso day-set]
+  (first
+   (keep (fn [offset]
+           (let [cand (dates/add-days iso offset)]
+             (when (contains? day-set (dates/weekday-key cand))
+               cand)))
+         (range 1 8))))
+
+(defn infer-recurrence-from-dates
+  "Infers a Lifestream recurrence cadence from a sequence of ISO due dates for repeated
+   Google Tasks instances sharing the same title."
+  [iso-dates]
+  (let [distinct-sorted (vec (sort (distinct (keep dates/normalize-date iso-dates))))
+        recent (if (> (count distinct-sorted) 8)
+                 (subvec distinct-sorted (- (count distinct-sorted) 8))
+                 distinct-sorted)]
+    (if (< (count recent) 2)
+      ""
+      (let [pairs (map vector recent (rest recent))
+            diffs (mapv (fn [[a b]] (dates/diff-days a b)) pairs)]
+        (cond
+          (every? #(= 1 %) diffs)
+          "daily"
+
+          (every? #(= 7 %) diffs)
+          "weekly"
+
+          (monthly-series? recent)
+          "monthly"
+
+          (yearly-series? recent)
+          "yearly"
+
+          (and (>= (count recent) 3)
+               (every? #(contains? #{"mon" "tue" "wed" "thu" "fri"} (dates/weekday-key %)) recent)
+               (every? (fn [[a b]] (= b (next-weekday-in-set a #{"mon" "tue" "wed" "thu" "fri"}))) pairs))
+          "weekdays"
+
+          (and (>= (count recent) 3)
+               (every? #(<= 1 % 6) diffs))
+          (let [day-keys (mapv dates/weekday-key recent)
+                day-set (set day-keys)
+                freq-map (frequencies day-keys)]
+            (if (and (>= (count day-set) 2)
+                     (some #(>= % 2) (vals freq-map))
+                     (every? (fn [[a b]] (= b (next-weekday-in-set a day-set))) pairs))
+              (if (= day-set #{"mon" "tue" "wed" "thu" "fri"})
+                "weekdays"
+                (dates/format-recurrence-days day-set))
+              ""))
+
+          :else "")))))
+
+(defn- extract-gtask-due-date [gtask]
+  (let [due-raw (:due gtask)]
+    (when (and (string? due-raw) (>= (count due-raw) 10))
+      (dates/normalize-date (subs due-raw 0 10)))))
+
+(defn- extract-gtask-explicit-recurrence [gtask]
+  (or (when-let [r (:recurrence gtask)]
+        (or (parse-rrule (if (sequential? r) (first r) (str r)))
+            (let [norm (dates/normalize-recurrence (str r))]
+              (when-not (str/blank? norm) norm))))
+      (parse-rrule (:notes gtask))))
 
 (defn google-task->entry
-  "Converts a Google Tasks API v1 task map into a Lifestream :task entry."
-  [gtask {:keys [today list-name now]}]
+  "Converts a single Google Tasks API v1 task map into a Lifestream :task entry."
+  [gtask {:keys [today list-name now recurrence completed-dates override-id override-date]}]
   (let [title (str/trim (or (:title gtask) ""))
         notes (str/trim (or (:notes gtask) ""))
         full-text (cond
@@ -534,40 +741,104 @@
                     (str title "\n" notes)
                     (not (str/blank? title)) title
                     :else notes)
-        due-raw (:due gtask)
-        due-date (when (and (string? due-raw) (>= (count due-raw) 10))
-                   (dates/normalize-date (subs due-raw 0 10)))
+        due-date (or override-date (extract-gtask-due-date gtask))
         done? (= "completed" (:status gtask))
         ts (or now (dates/now-iso))
+        rec (or recurrence (extract-gtask-explicit-recurrence gtask) "")
         tag (when (and (string? list-name) (not (str/blank? list-name)))
               (normalize-tag (str/lower-case list-name)))]
     (when-not (str/blank? full-text)
-      (make-entry {:id (str "gtask-" (:id gtask))
+      (make-entry {:id (or override-id (str "gtask-" (:id gtask)))
                    :type :task
                    :date (or due-date today (dates/today-iso))
                    :text full-text
-                   :completed done?
+                   :completed (if (str/blank? rec) done? false)
+                   :recurrence rec
+                   :completed-dates (if (str/blank? rec) #{} (or completed-dates #{}))
                    :tags (if tag [tag] [])
                    :created-at (or (:updated gtask) ts)
                    :updated-at ts}))))
 
+(defn convert-google-tasks
+  "Converts a list of Google Tasks API v1 items into Lifestream entries.
+   Detects repeating tasks via explicit RRULE metadata or repeated due-date history across
+   completed + active instances sharing the same title, collapsing each repeating series
+   into a single recurring Lifestream task."
+  [gtasks {:keys [today list-name include-completed? now]}]
+  (let [non-empty (filter #(not (and (str/blank? (:title %)) (str/blank? (:notes %)))) gtasks)
+        groups (vals (group-by (fn [t]
+                                 [(str/lower-case (str/trim (or (:title t) "")))
+                                  (str/trim (or (:notes t) ""))])
+                               non-empty))]
+    (vec
+     (mapcat
+      (fn [grp]
+        (let [sorted-grp (sort-by #(or (extract-gtask-due-date %) "9999-99-99") grp)
+              due-dates (keep extract-gtask-due-date sorted-grp)
+              explicit-rec (some extract-gtask-explicit-recurrence sorted-grp)
+              inferred-rec (or explicit-rec (infer-recurrence-from-dates due-dates))]
+          (if-not (str/blank? inferred-rec)
+            (let [active (filter #(not= "completed" (:status %)) sorted-grp)
+                  completed (filter #(= "completed" (:status %)) sorted-grp)]
+              (if (and (not include-completed?) (empty? active))
+                []
+                (let [earliest (first sorted-grp)
+                      anchor-task (if include-completed?
+                                    earliest
+                                    (or (first active) earliest))
+                      start-date (or (extract-gtask-due-date anchor-task) today (dates/today-iso))
+                      done-dates (->> completed
+                                      (keep extract-gtask-due-date)
+                                      (filter #(not (neg? (compare % start-date))))
+                                      set)
+                      series-id (str "gtask-rec-" (:id earliest))]
+                  (if-let [entry (google-task->entry anchor-task
+                                                     {:today today
+                                                      :list-name list-name
+                                                      :now now
+                                                      :recurrence inferred-rec
+                                                      :completed-dates done-dates
+                                                      :override-id series-id
+                                                      :override-date start-date})]
+                    [entry]
+                    []))))
+            (->> sorted-grp
+                 (filter #(or include-completed? (not= "completed" (:status %))))
+                 (keep #(google-task->entry % {:today today :list-name list-name :now now}))))))
+      groups))))
+
 (defn merge-imported-tasks
-  "Merges imported Google Tasks into existing entries, skipping any already-imported task IDs.
-   Returns {:entries updated-entries :imported-count n :skipped-count m}."
+  "Merges imported Google Tasks into existing entries, skipping duplicates and updating
+   recurrence/completed-dates if a previously imported series gained new occurrences.
+   Returns {:entries updated-entries :imported-count n :skipped-count m :recurring-count r}."
   [existing-entries imported-entries]
-  (let [existing-ids (set (map :id existing-entries))]
+  (let [existing-by-id (into {} (map (juxt :id identity) existing-entries))]
     (reduce
-     (fn [{:keys [entries imported-count skipped-count]} candidate]
-       (if (contains? existing-ids (:id candidate))
-         {:entries entries
-          :imported-count imported-count
-          :skipped-count (inc skipped-count)}
+     (fn [{:keys [entries imported-count skipped-count recurring-count]} candidate]
+       (if-let [prev (get existing-by-id (:id candidate))]
+         (let [merged-dates (into (or (:completed-dates prev) #{}) (:completed-dates candidate))
+               new-rec (if (str/blank? (:recurrence prev)) (:recurrence candidate) (:recurrence prev))
+               updated? (or (not= merged-dates (:completed-dates prev))
+                            (not= new-rec (:recurrence prev)))]
+           (if updated?
+             {:entries (sort-entries
+                        (update-entry-by-id
+                         entries (:id candidate)
+                         #(assoc % :recurrence new-rec :completed-dates merged-dates)))
+              :imported-count imported-count
+              :skipped-count (inc skipped-count)
+              :recurring-count recurring-count}
+             {:entries entries
+              :imported-count imported-count
+              :skipped-count (inc skipped-count)
+              :recurring-count recurring-count}))
          (let [ord (next-order-for-day entries (:date candidate))
                with-ord (assoc candidate :order ord)]
            {:entries (sort-entries (conj entries with-ord))
             :imported-count (inc imported-count)
-            :skipped-count skipped-count})))
-     {:entries (vec existing-entries) :imported-count 0 :skipped-count 0}
+            :skipped-count skipped-count
+            :recurring-count (if (recurring-task? with-ord) (inc recurring-count) recurring-count)})))
+     {:entries (vec existing-entries) :imported-count 0 :skipped-count 0 :recurring-count 0}
      imported-entries)))
 
 (defn sample-demo-entries

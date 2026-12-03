@@ -521,7 +521,7 @@ class MainActivity : AppCompatActivity() {
                 val qTasks = JSONObject.quote(tasksJson)
                 val qName = JSONObject.quote(listName)
                 webView.evaluateJavascript(
-                    "window.lifestreamBridge && window.lifestreamBridge.receiveImportedTasks($qTasks, $qName);",
+                    "window.lifestreamBridge && window.lifestreamBridge.receiveImportedTasks($qTasks, $qName, $includeCompleted);",
                     null
                 )
             } catch (e: Exception) {

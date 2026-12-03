@@ -5,7 +5,7 @@
 
 (defn initial-state
   ([] (initial-state {}))
-  ([{:keys [today client-id hide-completed? android-mode? tag-mru]}]
+  ([{:keys [today client-id hide-completed? android-mode? tag-mru tag-colors]}]
    {:today (or today (dates/today-iso))
     :android-mode? (boolean android-mode?)
     ;; Auth & storage
@@ -32,6 +32,8 @@
     :active-tags #{}
     :tag-filter-open? false
     :tag-mru (or tag-mru {})
+    :tag-colors (or tag-colors {})
+    :color-picker-tag nil
     ;; Editing & creation
     :editing-id nil
     :editing-occ-key nil
@@ -213,18 +215,24 @@
                    [:effect/load-demo-entries {:today (:today state)}])]}
 
       :demo/entries-loaded
-      (let [[entries] args]
+      (let [[entries] args
+            sorted (model/sort-entries entries)
+            next-colors (model/ensure-tag-colors sorted (:tag-colors state))]
         {:state (assoc state
-                       :entries (model/sort-entries entries)
+                       :entries sorted
+                       :tag-colors next-colors
                        :sync-status :synced)
-         :effects [[:effect/scroll-to-today {:behavior "auto"}]]})
+         :effects (cond-> [[:effect/scroll-to-today {:behavior "auto"}]]
+                    (not= next-colors (:tag-colors state))
+                    (conj [:effect/save-tag-colors next-colors]))})
 
       :auth/sign-out
       {:state (assoc (initial-state {:today (:today state)
                                      :client-id (:google-client-id state)
                                      :hide-completed? (:hide-completed? state)
                                      :android-mode? (:android-mode? state)
-                                     :tag-mru (:tag-mru state)})
+                                     :tag-mru (:tag-mru state)
+                                     :tag-colors (:tag-colors state)})
                      :auth-status :signed-out)
        :effects (into [[:effect/clear-session]]
                       (cond
@@ -245,30 +253,36 @@
                      sync-status sync-error auth-error scroll-to-today?]}] args
             next-status (or auth-status (:auth-status state))
             becoming-ready? (and (not= (:auth-status state) :ready)
-                                 (= next-status :ready))]
+                                 (= next-status :ready))
+            sorted-entries (when (some? entries) (model/sort-entries entries))
+            next-colors (if (some? sorted-entries)
+                          (model/ensure-tag-colors sorted-entries (:tag-colors state))
+                          (:tag-colors state))]
         {:state (cond-> state
                   (some? storage-mode) (assoc :storage-mode storage-mode)
                   (some? auth-status) (assoc :auth-status auth-status)
-                  (some? entries) (assoc :entries (model/sort-entries entries))
+                  (some? sorted-entries) (assoc :entries sorted-entries :tag-colors next-colors)
                   (some? spreadsheet-id) (assoc :spreadsheet-id spreadsheet-id)
                   (some? sheet-title) (assoc :sheet-title sheet-title)
                   (some? sync-status) (assoc :sync-status sync-status)
                   (contains? (first args) :sync-error) (assoc :sync-error sync-error)
                   (contains? (first args) :auth-error) (assoc :auth-error auth-error)
                   (= sync-status :synced) (assoc :dirty? false))
-         :effects (if (or becoming-ready? scroll-to-today?)
-                    [[:effect/scroll-to-today {:behavior "auto"}]]
-                    [])})
+         :effects (cond-> []
+                    (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors])
+                    (or becoming-ready? scroll-to-today?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
 
       ;; --- Google Sheet Lifecycle ---
       :sheet/loaded
       (let [[{:keys [spreadsheet-id sheet-title entries row-count created? silent?]}] args
-            sorted (model/sort-entries entries)]
+            sorted (model/sort-entries entries)
+            next-colors (model/ensure-tag-colors sorted (:tag-colors state))]
         {:state (cond-> (assoc state
                                :auth-status :ready
                                :spreadsheet-id spreadsheet-id
                                :sheet-title (or sheet-title "Entries")
                                :entries sorted
+                               :tag-colors next-colors
                                :sheet-row-count (or row-count (inc (count sorted)))
                                :sync-status :synced
                                :sync-error nil
@@ -282,6 +296,7 @@
                              :sheet-title (or sheet-title "Entries")
                              :sheet-row-count (or row-count (inc (count sorted)))
                              :cached-entries sorted}]]
+                    (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors])
                     (not silent?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
 
       :sheet/refresh
@@ -359,8 +374,33 @@
              :effects (if mru-eff [mru-eff] [])})))
 
       :ui/clear-tag-filter
-      {:state (assoc state :active-tags #{} :tag-filter-open? false)
+      {:state (assoc state :active-tags #{} :tag-filter-open? false :color-picker-tag nil)
        :effects []}
+
+      :tag/toggle-color-picker
+      (let [[tag] args]
+        {:state (update state :color-picker-tag #(if (= % tag) nil tag))
+         :effects []})
+
+      :tag/set-color
+      (let [[raw-tag color-key] args
+            tag (model/normalize-tag raw-tag)
+            norm-color (model/normalize-tag-color color-key)]
+        (if (and tag norm-color)
+          (let [next-colors (assoc (or (:tag-colors state) {}) tag norm-color)]
+            {:state (assoc state :tag-colors next-colors :color-picker-tag nil)
+             :effects [[:effect/save-tag-colors next-colors]]})
+          {:state state :effects []}))
+
+      :tag/cycle-color
+      (let [[raw-tag] args
+            tag (model/normalize-tag raw-tag)]
+        (if tag
+          (let [next-c (model/next-tag-color tag (:tag-colors state))
+                next-colors (assoc (or (:tag-colors state) {}) tag next-c)]
+            {:state (assoc state :tag-colors next-colors)
+             :effects [[:effect/save-tag-colors next-colors]]})
+          {:state state :effects []}))
 
       :ui/scroll-to-today
       {:state state
@@ -492,16 +532,20 @@
                                 :type new-type
                                 :time (if (= new-type :event) (:time e) "")
                                 :completed (if (= new-type :task) (boolean (:completed e)) false)
-                                :recurrence (if (= new-type :task) (or (:recurrence e) "") "")
+                                :recurrence (if (model/recurrence-supported? new-type) (or (:recurrence e) "") "")
                                 :completed-dates (if (= new-type :task) (or (:completed-dates e) #{}) #{})
                                 :updated-at now)))
 
                      :recurrence
-                     (let [rec (dates/normalize-recurrence value)]
+                     (let [rec (if (model/recurrence-supported? (:type e))
+                                 (dates/normalize-recurrence value)
+                                 "")]
                        (assoc e
                               :recurrence rec
-                              :completed (if (str/blank? rec) (boolean (:completed e)) false)
-                              :completed-dates (if (str/blank? rec) #{} (or (:completed-dates e) #{}))
+                              :completed (if (and (= (:type e) :task) (str/blank? rec)) (boolean (:completed e)) false)
+                              :completed-dates (if (and (= (:type e) :task) (not (str/blank? rec)))
+                                                 (or (:completed-dates e) #{})
+                                                 #{})
                               :updated-at now))
 
                      :completed
@@ -518,6 +562,68 @@
                                                        {:immediate? true})]]
                         date-changed? (conj [:effect/clear-animation :moved id 650]))})))
 
+      :entry/set-recurrence-mode
+      (let [[id mode display-date] args
+            entry (model/find-entry (:entries state) id)]
+        (if (or (nil? entry) (not (model/recurrence-supported? (:type entry))))
+          {:state state :effects []}
+          (let [anchor (or (dates/normalize-date display-date) (:date entry))
+                new-rec (if (= mode "custom-days")
+                          (if (dates/custom-days-recurrence? (:recurrence entry))
+                            (:recurrence entry)
+                            (dates/format-recurrence-days [(dates/weekday-key anchor)]))
+                          (dates/normalize-recurrence mode))
+                turning-off? (str/blank? new-rec)
+                updated (model/update-entry-by-id
+                         (:entries state) id
+                         (fn [e]
+                           (assoc e
+                                  :date (if turning-off? anchor (:date e))
+                                  :recurrence new-rec
+                                  :completed (if (and (= (:type e) :task) turning-off?)
+                                               (model/completed-on-date? e anchor)
+                                               false)
+                                  :completed-dates (if (and (= (:type e) :task) (not turning-off?))
+                                                     (or (:completed-dates e) #{})
+                                                     #{})
+                                  :updated-at now)))
+                next-occ (if turning-off? id (str id "@" anchor))]
+            {:state (assoc state
+                           :entries (model/sort-entries updated)
+                           :editing-occ-key (if (= (:editing-id state) id) next-occ (:editing-occ-key state)))
+             :effects [[:effect/sync-entries {:immediate? true}]]})))
+
+      :entry/toggle-recurrence-day
+      (let [[id day-key display-date] args
+            entry (model/find-entry (:entries state) id)]
+        (if (or (nil? entry) (not (model/recurrence-supported? (:type entry))))
+          {:state state :effects []}
+          (let [anchor (or (dates/normalize-date display-date) (:date entry))
+                curr-days (dates/parse-recurrence-days (:recurrence entry))
+                next-days (if (contains? curr-days day-key)
+                            (disj curr-days day-key)
+                            (conj curr-days day-key))
+                new-rec (dates/format-recurrence-days next-days)
+                turning-off? (str/blank? new-rec)
+                updated (model/update-entry-by-id
+                         (:entries state) id
+                         (fn [e]
+                           (assoc e
+                                  :date (if turning-off? anchor (:date e))
+                                  :recurrence new-rec
+                                  :completed (if (and (= (:type e) :task) turning-off?)
+                                               (model/completed-on-date? e anchor)
+                                               false)
+                                  :completed-dates (if (and (= (:type e) :task) (not turning-off?))
+                                                     (or (:completed-dates e) #{})
+                                                     #{})
+                                  :updated-at now)))
+                next-occ (if turning-off? id (str id "@" anchor))]
+            {:state (assoc state
+                           :entries (model/sort-entries updated)
+                           :editing-occ-key (if (= (:editing-id state) id) next-occ (:editing-occ-key state)))
+             :effects [[:effect/sync-entries {:immediate? true}]]})))
+
       :entry/set-tag-input
       (let [[val] args]
         {:state (assoc state :entry-tag-input (or val ""))
@@ -531,9 +637,15 @@
           (let [updated (model/update-entry-by-id
                          (:entries state) id
                          #(assoc % :tags (model/normalize-tags (conj (:tags %) tag)) :updated-at now))
+                next-colors (model/assign-tag-color-if-new (:entries state) (:tag-colors state) tag)
+                colors-changed? (not= next-colors (:tag-colors state))
                 [next-state mru-eff] (bump-tag-mru state tag now)]
-            {:state (assoc next-state :entries updated :entry-tag-input "")
-             :effects [mru-eff [:effect/sync-entries {:immediate? true}]]})
+            {:state (assoc next-state
+                           :entries updated
+                           :tag-colors next-colors
+                           :entry-tag-input "")
+             :effects (cond-> [mru-eff [:effect/sync-entries {:immediate? true}]]
+                        colors-changed? (conj [:effect/save-tag-colors next-colors]))})
           {:state (assoc state :entry-tag-input "") :effects []}))
 
       :entry/tag-keydown
@@ -737,7 +849,9 @@
                                  :time (if (= t :event)
                                          (if (str/blank? prev-time) "09:00" prev-time)
                                          "")
-                                 :recurrence (if (= t :task) (or (get-in state [:composer :recurrence]) "") "")))
+                                 :recurrence (if (model/recurrence-supported? t)
+                                               (or (get-in state [:composer :recurrence]) "")
+                                               "")))
                   :date (if (dates/valid-date? value)
                           (assoc (:composer state) :date value)
                           (:composer state))
@@ -749,15 +863,42 @@
             {:state (assoc state :composer next-composer)
              :effects []})))
 
+      :composer/set-recurrence-mode
+      (let [[mode] args
+            comp (:composer state)]
+        (if (or (nil? comp) (not (model/recurrence-supported? (:type comp))))
+          {:state state :effects []}
+          (let [new-rec (if (= mode "custom-days")
+                          (if (dates/custom-days-recurrence? (:recurrence comp))
+                            (:recurrence comp)
+                            (dates/format-recurrence-days [(dates/weekday-key (:date comp))]))
+                          (dates/normalize-recurrence mode))]
+            {:state (assoc-in state [:composer :recurrence] new-rec)
+             :effects []})))
+
+      :composer/toggle-recurrence-day
+      (let [[day-key] args
+            comp (:composer state)]
+        (if (or (nil? comp) (not (model/recurrence-supported? (:type comp))))
+          {:state state :effects []}
+          (let [curr (dates/parse-recurrence-days (:recurrence comp))
+                next-days (if (contains? curr day-key) (disj curr day-key) (conj curr day-key))]
+            {:state (assoc-in state [:composer :recurrence] (dates/format-recurrence-days next-days))
+             :effects []})))
+
       :composer/add-tag
       (let [[raw-tag] args
             tag (model/normalize-tag raw-tag)]
         (if (and (:composer state) tag)
-          (let [[next-state mru-eff] (bump-tag-mru state tag now)]
+          (let [next-colors (model/assign-tag-color-if-new (:entries state) (:tag-colors state) tag)
+                colors-changed? (not= next-colors (:tag-colors state))
+                [next-state mru-eff] (bump-tag-mru state tag now)]
             {:state (-> next-state
+                        (assoc :tag-colors next-colors)
                         (update-in [:composer :tags] #(model/normalize-tags (conj (or % []) tag)))
                         (assoc-in [:composer :tag-input] ""))
-             :effects [mru-eff]})
+             :effects (cond-> [mru-eff]
+                        colors-changed? (conj [:effect/save-tag-colors next-colors]))})
           {:state (cond-> state (:composer state) (assoc-in [:composer :tag-input] ""))
            :effects []}))
 
@@ -803,7 +944,7 @@
                                          :order ord
                                          :text (str/trim text)
                                          :tags clean-tags
-                                         :recurrence (if (= t :task) recurrence "")
+                                         :recurrence (if (model/recurrence-supported? t) recurrence "")
                                          :completed false
                                          :created-at now
                                          :updated-at now})
@@ -873,22 +1014,30 @@
                                                :include-completed? include-completed?}])]}))
 
       :gtasks/import-completed
-      (let [[{:keys [tasks list-name]}] args
-            converted (keep #(model/google-task->entry % {:today (:today state)
-                                                          :list-name list-name
-                                                          :now now})
-                            tasks)
-            {:keys [entries imported-count skipped-count]}
+      (let [[{:keys [tasks list-name include-completed?]}] args
+            inc-done? (if (some? include-completed?)
+                        (boolean include-completed?)
+                        (boolean (get-in state [:tasks-import :include-completed?])))
+            converted (model/convert-google-tasks tasks {:today (:today state)
+                                                         :list-name list-name
+                                                         :include-completed? inc-done?
+                                                         :now now})
+            {:keys [entries imported-count skipped-count recurring-count]}
             (model/merge-imported-tasks (:entries state) converted)
+            next-colors (model/ensure-tag-colors entries (:tag-colors state))
             msg (str "Imported " imported-count " task" (when (not= imported-count 1) "s")
-                     (when (pos? skipped-count) (str " (" skipped-count " already imported)")))]
+                     (when (pos? recurring-count)
+                       (str " (" recurring-count " repeating)"))
+                     (when (pos? skipped-count)
+                       (str " · " skipped-count " already imported")))]
         {:state (assoc state
                        :entries entries
+                       :tag-colors next-colors
                        :tasks-import nil
                        :toast {:message msg})
-         :effects (if (pos? imported-count)
-                    [[:effect/sync-entries {:immediate? true}]]
-                    [])})
+         :effects (cond-> []
+                    (not= entries (:entries state)) (conj [:effect/sync-entries {:immediate? true}])
+                    (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors]))})
 
       :gtasks/error
       (let [[message] args]

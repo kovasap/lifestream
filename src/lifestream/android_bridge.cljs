@@ -122,10 +122,12 @@
                   (catch :default e
                     (dispatch! [[:gtasks/error (or (.-message e) "Failed to parse Google Task lists.")]])))))
     (gobj/set receiver "receiveImportedTasks"
-              (fn [json-str list-name]
+              (fn [json-str list-name include-completed]
                 (try
                   (let [tasks (js->clj (.parse js/JSON json-str) :keywordize-keys true)]
-                    (dispatch! [[:gtasks/import-completed {:tasks tasks :list-name list-name}]]))
+                    (dispatch! [[:gtasks/import-completed {:tasks tasks
+                                                           :list-name list-name
+                                                           :include-completed? (boolean include-completed)}]]))
                   (catch :default e
                     (dispatch! [[:gtasks/error (or (.-message e) "Failed to parse imported tasks.")]])))))
     (gobj/set receiver "receiveTasksError"

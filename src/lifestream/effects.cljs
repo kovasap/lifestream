@@ -120,6 +120,10 @@
     (let [[mru] args]
       (storage/save-tag-mru! mru))
 
+    :effect/save-tag-colors
+    (let [[colors] args]
+      (storage/save-tag-colors! colors))
+
     :effect/save-session
     (let [[session] args]
       (storage/save-session! session))
@@ -197,7 +201,8 @@
       (-> (google/fetch-tasks-in-list! tasks-token list-id include-completed?)
           (.then (fn [tasks]
                    (dispatch! [[:gtasks/import-completed {:tasks tasks
-                                                          :list-name list-name}]])))
+                                                          :list-name list-name
+                                                          :include-completed? include-completed?}]])))
           (.catch (fn [err]
                     (dispatch! [[:gtasks/error (or (.-message err) "Failed to fetch tasks from Google Tasks.")]])))))
 

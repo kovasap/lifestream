@@ -43,6 +43,10 @@ data class Entry(
     val recurrence: String = "",
     val completedDates: Set<String> = emptySet()
 ) {
+    fun supportsRecurrence(): Boolean = type == EntryType.TASK || type == EntryType.EVENT
+
+    fun isRecurring(): Boolean = supportsRecurrence() && recurrence.isNotBlank()
+
     fun isRecurringTask(): Boolean = type == EntryType.TASK && recurrence.isNotBlank()
 
     fun isCompletedOnDate(dateIso: String): Boolean {
@@ -76,7 +80,7 @@ data class Entry(
     }
 
     fun toJson(): JSONObject {
-        val rec = if (type == EntryType.TASK) normalizeRecurrence(recurrence) else ""
+        val rec = if (supportsRecurrence()) normalizeRecurrence(recurrence) else ""
         return JSONObject().apply {
             put("id", id)
             put("type", type.wireName)
@@ -94,7 +98,7 @@ data class Entry(
     }
 
     fun toSheetRow(): List<String> {
-        val rec = if (type == EntryType.TASK) normalizeRecurrence(recurrence) else ""
+        val rec = if (supportsRecurrence()) normalizeRecurrence(recurrence) else ""
         val orderStr = if (order == floor(order)) order.toLong().toString() else order.toString()
         val completedCell = if (type == EntryType.TASK && rec.isEmpty()) {
             if (completed) "TRUE" else "FALSE"
@@ -134,6 +138,7 @@ data class Entry(
         )
 
         private val VALID_RECURRENCES = setOf("daily", "weekdays", "weekly", "monthly", "yearly")
+        private val WEEKDAY_ORDER = listOf("sun", "mon", "tue", "wed", "thu", "fri", "sat")
         private val TIME_REGEX = Regex("^(\\d{1,2}):(\\d{2})(?::\\d{2})?$")
         private val SLASH_YMD = Regex("^(\\d{4})/(\\d{1,2})/(\\d{1,2})$")
         private val SLASH_MDY = Regex("^(\\d{1,2})/(\\d{1,2})/(\\d{4})$")
@@ -176,7 +181,18 @@ data class Entry(
 
         fun normalizeRecurrence(raw: String?): String {
             val s = raw?.trim()?.lowercase(Locale.US) ?: ""
-            return if (s in VALID_RECURRENCES) s else ""
+            if (s in VALID_RECURRENCES) return s
+            if (s.startsWith("days:")) {
+                val selected = s.substring(5)
+                    .split(",")
+                    .map { it.trim() }
+                    .filter { it in WEEKDAY_ORDER }
+                    .toSet()
+                if (selected.isEmpty()) return ""
+                val canonical = WEEKDAY_ORDER.filter { it in selected }
+                return "days:${canonical.joinToString(",")}"
+            }
+            return ""
         }
 
         fun normalizeTags(raw: List<String>?): List<String> {
@@ -204,12 +220,29 @@ data class Entry(
             return s in setOf("true", "1", "yes", "y", "x")
         }
 
+        private fun dayOfWeekKey(date: LocalDate): String {
+            return when (date.dayOfWeek.value) {
+                7 -> "sun"
+                1 -> "mon"
+                2 -> "tue"
+                3 -> "wed"
+                4 -> "thu"
+                5 -> "fri"
+                6 -> "sat"
+                else -> ""
+            }
+        }
+
         fun recurrenceMatches(startIso: String, recurrence: String, targetIso: String): Boolean {
             val rec = normalizeRecurrence(recurrence)
             val start = try { LocalDate.parse(startIso) } catch (_: Exception) { return false }
             val target = try { LocalDate.parse(targetIso) } catch (_: Exception) { return false }
             if (rec.isEmpty()) return start == target
             if (target.isBefore(start)) return false
+            if (rec.startsWith("days:")) {
+                val allowed = rec.substring(5).split(",").toSet()
+                return dayOfWeekKey(target) in allowed
+            }
             return when (rec) {
                 "daily" -> true
                 "weekdays" -> target.dayOfWeek.value in 1..5
@@ -234,7 +267,11 @@ data class Entry(
             val rawId = obj.optString("id").trim()
             val created = obj.optString("createdAt").ifBlank { now }
             val updated = obj.optString("updatedAt").ifBlank { created }
-            val rec = if (type == EntryType.TASK) normalizeRecurrence(obj.optString("recurrence")) else ""
+            val rec = if (type == EntryType.TASK || type == EntryType.EVENT) {
+                normalizeRecurrence(obj.optString("recurrence"))
+            } else {
+                ""
+            }
 
             val tagsList = mutableListOf<String>()
             val tagsArr = obj.optJSONArray("tags")
@@ -333,7 +370,11 @@ data class Entry(
             val now = Instant.now().toString()
             val created = createdStr.ifEmpty { now }
             val updated = updatedStr.ifEmpty { created }
-            val rec = if (type == EntryType.TASK) normalizeRecurrence(recurrenceStr) else ""
+            val rec = if (type == EntryType.TASK || type == EntryType.EVENT) {
+                normalizeRecurrence(recurrenceStr)
+            } else {
+                ""
+            }
 
             return Entry(
                 id = id.ifEmpty { "row-$rowIdx-${UUID.randomUUID()}" },

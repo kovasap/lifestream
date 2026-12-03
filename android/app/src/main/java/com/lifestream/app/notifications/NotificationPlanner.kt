@@ -35,26 +35,39 @@ object NotificationPlanner {
         val nowMillis = now.atZone(zone).toInstant().toEpochMilli()
         val horizonMillis = now.plusHours(horizonHours).atZone(zone).toInstant().toEpochMilli()
         val leadMinutes = settings.eventLeadMinutes.toLong().coerceAtLeast(0L)
+        val startDay = now.toLocalDate()
+        val endDay = now.plusHours(horizonHours).toLocalDate()
+        val alerts = mutableListOf<PlannedEventAlert>()
 
-        return entries.mapNotNull { entry ->
-            if (entry.type != EntryType.EVENT) return@mapNotNull null
-            val date = try {
-                LocalDate.parse(entry.date)
-            } catch (_: Exception) {
-                return@mapNotNull null
-            }
-            val time = entry.parsedLocalTime() ?: return@mapNotNull null
-            val startDateTime = LocalDateTime.of(date, time)
-            val triggerDateTime = startDateTime.minusMinutes(leadMinutes)
-            val startMillis = startDateTime.atZone(zone).toInstant().toEpochMilli()
-            val triggerMillis = triggerDateTime.atZone(zone).toInstant().toEpochMilli()
-
-            if (triggerMillis in (nowMillis + 1_000L)..horizonMillis) {
-                PlannedEventAlert(entry, triggerMillis, startMillis)
+        for (entry in entries) {
+            if (entry.type != EntryType.EVENT) continue
+            val time = entry.parsedLocalTime() ?: continue
+            val candidateDates = if (entry.isRecurring()) {
+                val list = mutableListOf<LocalDate>()
+                var d = startDay
+                while (!d.isAfter(endDay)) {
+                    if (Entry.recurrenceMatches(entry.date, entry.recurrence, d.toString())) {
+                        list.add(d)
+                    }
+                    d = d.plusDays(1)
+                }
+                list
             } else {
-                null
+                val parsed = try { LocalDate.parse(entry.date) } catch (_: Exception) { null }
+                if (parsed != null) listOf(parsed) else emptyList()
             }
-        }.sortedBy { it.triggerAtMillis }
+
+            for (date in candidateDates) {
+                val startDateTime = LocalDateTime.of(date, time)
+                val triggerDateTime = startDateTime.minusMinutes(leadMinutes)
+                val startMillis = startDateTime.atZone(zone).toInstant().toEpochMilli()
+                val triggerMillis = triggerDateTime.atZone(zone).toInstant().toEpochMilli()
+                if (triggerMillis in (nowMillis + 1_000L)..horizonMillis) {
+                    alerts.add(PlannedEventAlert(entry, triggerMillis, startMillis))
+                }
+            }
+        }
+        return alerts.sortedBy { it.triggerAtMillis }
     }
 
     fun nextDailyTaskReminderMillis(
@@ -84,8 +97,13 @@ object NotificationPlanner {
 
     fun eventsForDate(entries: List<Entry>, date: LocalDate): List<Entry> {
         val iso = date.toString()
-        return Entry.sortEntries(entries).filter {
-            it.type == EntryType.EVENT && it.date == iso
+        return Entry.sortEntries(entries).filter { e ->
+            if (e.type != EntryType.EVENT) return@filter false
+            if (e.isRecurring()) {
+                Entry.recurrenceMatches(e.date, e.recurrence, iso)
+            } else {
+                e.date == iso
+            }
         }
     }
 
