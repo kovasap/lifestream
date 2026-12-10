@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.widget.RemoteViews
+import androidx.core.content.ContextCompat
 import com.lifestream.app.R
 import com.lifestream.app.data.LifestreamRepository
 import com.lifestream.app.notifications.SyncWorker
@@ -83,12 +84,18 @@ class LifestreamWidgetProvider : AppWidgetProvider() {
                 }
                 notifyDataChanged(context)
             }
+
+            ACTION_TOGGLE_PAST_OBS -> {
+                val repo = LifestreamRepository(context)
+                repo.widgetShowPastObservations = !repo.widgetShowPastObservations
+            }
         }
     }
 
     companion object {
         const val ACTION_ITEM_CLICK = "com.lifestream.app.WIDGET_ACTION_ITEM_CLICK"
         const val ACTION_REFRESH = "com.lifestream.app.WIDGET_ACTION_REFRESH"
+        const val ACTION_TOGGLE_PAST_OBS = "com.lifestream.app.WIDGET_ACTION_TOGGLE_PAST_OBS"
         const val EXTRA_ITEM_ACTION = "item_action"
         const val EXTRA_ENTRY_ID = "entry_id"
         const val EXTRA_OCCURRENCE_DATE = "occurrence_date"
@@ -148,6 +155,32 @@ class LifestreamWidgetProvider : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshPi)
+
+            // Header "Obs" toggle -> toggles showing last N observations before today above tasks
+            val repo = LifestreamRepository(context)
+            val showPastObs = repo.widgetShowPastObservations
+            val toggleObsIntent = Intent(context, LifestreamWidgetProvider::class.java).apply {
+                action = ACTION_TOGGLE_PAST_OBS
+            }
+            val toggleObsPi = PendingIntent.getBroadcast(
+                context,
+                1005,
+                toggleObsIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            views.setOnClickPendingIntent(R.id.widget_btn_toggle_obs, toggleObsPi)
+            views.setInt(
+                R.id.widget_btn_toggle_obs,
+                "setBackgroundResource",
+                if (showPastObs) R.drawable.widget_obs_pill else R.drawable.widget_toggle_off
+            )
+            views.setTextColor(
+                R.id.widget_btn_toggle_obs,
+                ContextCompat.getColor(
+                    context,
+                    if (showPastObs) R.color.obs_color else R.color.text_secondary
+                )
+            )
 
             // List item click template (explicit intent + MUTABLE so fill-in intents merge extras)
             val templateIntent = Intent(context, LifestreamWidgetProvider::class.java).apply {

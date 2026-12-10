@@ -19,6 +19,10 @@
     <color name="obs_soft">#FFFBEB</color>
     <color name="obs_border">#FDE68A</color>
 
+    <color name="overdue_color">#A65454</color>
+    <color name="overdue_soft">#FAF4F4</color>
+    <color name="overdue_border">#DEC3C3</color>
+
     <color name="widget_icon_primary">#1C1917</color>
     <color name="widget_icon_secondary">#57534E</color>
 </resources>

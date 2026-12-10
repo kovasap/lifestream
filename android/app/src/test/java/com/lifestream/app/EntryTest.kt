@@ -2,6 +2,7 @@ package com.lifestream.app
 
 import com.lifestream.app.data.Entry
 import com.lifestream.app.data.EntryType
+import com.lifestream.app.widget.LifestreamWidgetService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -68,5 +69,48 @@ class EntryTest {
         val t1 = moved.first { it.id == "t1" }
         assertEquals("2026-12-05", t1.date)
         assertEquals(2.0, t1.order, 0.001)
+    }
+
+    @Test
+    fun customRecurrenceRulesMatchWebAppBehavior() {
+        assertEquals("every:2w:sun", Entry.normalizeRecurrence("every:2w:sun"))
+        assertEquals("every:2m:1sat", Entry.normalizeRecurrence("every:2m:1sat"))
+        assertEquals("every:3m:4", Entry.normalizeRecurrence("every:3m:4"))
+
+        // Every 2 weeks on Sun (started 2021-09-19)
+        assertTrue(Entry.recurrenceMatches("2021-09-19", "every:2w:sun", "2026-12-06"))
+        assertFalse(Entry.recurrenceMatches("2021-09-19", "every:2w:sun", "2026-12-13"))
+        assertTrue(Entry.recurrenceMatches("2021-09-19", "every:2w:sun", "2026-12-20"))
+
+        // Every 2 months on 1st Saturday (started 2023-08-05)
+        assertTrue(Entry.recurrenceMatches("2023-08-05", "every:2m:1sat", "2026-12-05"))
+        assertFalse(Entry.recurrenceMatches("2023-08-05", "every:2m:1sat", "2027-01-02"))
+        assertTrue(Entry.recurrenceMatches("2023-08-05", "every:2m:1sat", "2027-02-06"))
+
+        // Every 3 months on day 4 (started 2022-01-04)
+        assertFalse(Entry.recurrenceMatches("2022-01-04", "every:3m:4", "2026-12-04"))
+        assertTrue(Entry.recurrenceMatches("2022-01-04", "every:3m:4", "2027-01-04"))
+
+        // Monthly on last Friday
+        assertTrue(Entry.recurrenceMatches("2026-11-27", "every:1m:-1fri", "2026-12-25"))
+        assertFalse(Entry.recurrenceMatches("2026-11-27", "every:1m:-1fri", "2026-12-18"))
+    }
+
+    @Test
+    fun selectRecentPastObservationsReturnsLastNBeforeTodayChronologically() {
+        val entries = listOf(
+            Entry("o1", EntryType.OBSERVATION, "2026-12-01", order = 0.0, text = "Oldest"),
+            Entry("o2", EntryType.OBSERVATION, "2026-12-05", order = 0.0, text = "Dec 5 note"),
+            Entry("o3", EntryType.OBSERVATION, "2026-12-07", order = 0.0, text = "Dec 7 first"),
+            Entry("o4", EntryType.OBSERVATION, "2026-12-07", order = 1.0, text = "Dec 7 second"),
+            Entry("o5", EntryType.OBSERVATION, "2026-12-08", order = 0.0, text = "Yesterday"),
+            Entry("o6", EntryType.OBSERVATION, "2026-12-09", order = 0.0, text = "Today obs"),
+            Entry("t1", EntryType.TASK, "2026-12-08", order = 1.0, text = "Yesterday task")
+        )
+        val last4 = LifestreamWidgetService.selectRecentPastObservations(entries, "2026-12-09", 4)
+        assertEquals(listOf("o2", "o3", "o4", "o5"), last4.map { it.id })
+
+        val last2 = LifestreamWidgetService.selectRecentPastObservations(entries, "2026-12-09", 2)
+        assertEquals(listOf("o4", "o5"), last2.map { it.id })
     }
 }

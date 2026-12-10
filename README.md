@@ -24,9 +24,9 @@ The sheet uses column-specific styling:
 
 Columns are ordered with user-facing fields first: `date`, `text`, `completed`, `type`, `time`, `tags`, `recurrence`, `completed_dates`, `order`, `id`, `created_at`, `updated_at`.
 
-### Import from Google Tasks
+### Import from Google Tasks & Google Calendar
 
-Lifestream imports tasks from a chosen Google Tasks list (defaulting to "Reminders") directly into the spreadsheet, deduplicating previously imported tasks automatically.
+Lifestream imports tasks from a chosen Google Tasks list (defaulting to "Reminders") and events (including times and repeating rules) from a chosen Google Calendar directly into the spreadsheet, deduplicating previously imported items automatically.
 
 ### Web App
 
@@ -34,7 +34,7 @@ The web app is written in ClojureScript using Replicant as the data-driven rende
 
 It displays a single vertical scrolling feed like the Google Calendar "schedule" view, laying out life log entries across all time with the current day centered.
 
-Clicking an entry expands it in place and focuses a cursor so you can start typing with one click, edit its fields, or delete it.
+Hovering over an entry (or tapping it on touch devices) places a live cursor directly in the text without resizing the card—growing automatically if text wraps—and opens a floating panel to the right for tags, date, recurrence, type, and delete.
 
 You can click and drag entries across days to reschedule them, or drag entries within a single day to reorder them.
 

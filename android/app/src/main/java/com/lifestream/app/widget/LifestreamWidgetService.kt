@@ -19,11 +19,49 @@ class LifestreamWidgetService : RemoteViewsService() {
     override fun onGetViewFactory(intent: Intent): RemoteViewsFactory {
         return ScheduleWidgetFactory(applicationContext)
     }
+
+    companion object {
+        /**
+         * Returns the most recent [limit] observations strictly before [todayIso],
+         * ordered chronologically (oldest -> newest) so they read naturally into Today.
+         */
+        fun selectRecentPastObservations(
+            entries: List<Entry>,
+            todayIso: String,
+            limit: Int
+        ): List<Entry> {
+            val safeLimit = limit.coerceIn(0, 50)
+            if (safeLimit == 0) return emptyList()
+            val newestFirst = entries
+                .filter { it.type == EntryType.OBSERVATION && it.date < todayIso }
+                .sortedWith(
+                    compareByDescending<Entry> { it.date }
+                        .thenByDescending { it.order }
+                        .thenByDescending { it.createdAt }
+                        .thenByDescending { it.id }
+                )
+                .take(safeLimit)
+            return newestFirst.reversed()
+        }
+    }
 }
 
 private sealed class WidgetRow {
-    data class DayHeader(val dateIso: String, val label: String, val isToday: Boolean) : WidgetRow()
-    data class EntryItem(val entry: Entry, val displayDate: String, val completedOnDay: Boolean) : WidgetRow()
+    data class DayHeader(
+        val dateIso: String,
+        val label: String,
+        val isToday: Boolean,
+        val isOverdue: Boolean = false,
+        val isPastObs: Boolean = false
+    ) : WidgetRow()
+
+    data class EntryItem(
+        val entry: Entry,
+        val displayDate: String,
+        val completedOnDay: Boolean,
+        val isOverdue: Boolean = false,
+        val isPastObs: Boolean = false
+    ) : WidgetRow()
 }
 
 private class ScheduleWidgetFactory(
@@ -32,6 +70,7 @@ private class ScheduleWidgetFactory(
 
     private var rows: List<WidgetRow> = emptyList()
     private val headerFormatter = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault())
+    private val shortDateFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
 
     override fun onCreate() {
         loadRows()
@@ -47,14 +86,50 @@ private class ScheduleWidgetFactory(
         val todayIso = today.toString()
         val tomorrowIso = today.plusDays(1).toString()
         val hideCompleted = repo.hideCompleted
+        val showPastObs = repo.widgetShowPastObservations
+        val pastObsLimit = repo.getSettings().widgetPastObsCount
 
         val allEntries = repo.loadCachedEntries()
+        val recentPastObs = if (showPastObs) {
+            LifestreamWidgetService.selectRecentPastObservations(allEntries, todayIso, pastObsLimit)
+        } else {
+            emptyList()
+        }
         val recurringEntries = allEntries.filter { it.isRecurring() }
         val nonRecurringUpcoming = allEntries.filter { e ->
             !e.isRecurring() &&
                 e.date >= todayIso &&
                 !(hideCompleted && e.type == EntryType.TASK && e.completed)
         }
+
+        // Collect all uncompleted past tasks (non-recurring from any past date + recurring from last 14 days)
+        val overdueItems = mutableListOf<WidgetRow.EntryItem>()
+        for (e in allEntries) {
+            if (!e.isRecurring() && e.type == EntryType.TASK && !e.completed && e.date < todayIso) {
+                overdueItems.add(WidgetRow.EntryItem(e, e.date, completedOnDay = false, isOverdue = true))
+            }
+        }
+        val recurringTasks = recurringEntries.filter { it.type == EntryType.TASK }
+        if (recurringTasks.isNotEmpty()) {
+            for (offset in 14L downTo 1L) {
+                val pastIso = today.minusDays(offset).toString()
+                for (entry in recurringTasks) {
+                    if (Entry.recurrenceMatches(entry.date, entry.recurrence, pastIso) &&
+                        !entry.isCompletedOnDate(pastIso)
+                    ) {
+                        overdueItems.add(WidgetRow.EntryItem(entry, pastIso, completedOnDay = false, isOverdue = true))
+                    }
+                }
+            }
+        }
+        overdueItems.sortWith(
+            compareBy<WidgetRow.EntryItem>(
+                { it.displayDate },
+                { it.entry.order },
+                { it.entry.createdAt },
+                { it.entry.id }
+            )
+        )
 
         val dayBuckets = sortedMapOf<String, MutableList<WidgetRow.EntryItem>>()
 
@@ -85,6 +160,39 @@ private class ScheduleWidgetFactory(
         }
 
         val built = ArrayList<WidgetRow>()
+        if (recentPastObs.isNotEmpty()) {
+            built.add(
+                WidgetRow.DayHeader(
+                    dateIso = "past_obs",
+                    label = "Recent observations · ${recentPastObs.size}",
+                    isToday = false,
+                    isOverdue = false,
+                    isPastObs = true
+                )
+            )
+            for (obs in recentPastObs) {
+                built.add(
+                    WidgetRow.EntryItem(
+                        entry = obs,
+                        displayDate = obs.date,
+                        completedOnDay = false,
+                        isOverdue = false,
+                        isPastObs = true
+                    )
+                )
+            }
+        }
+        if (overdueItems.isNotEmpty()) {
+            built.add(
+                WidgetRow.DayHeader(
+                    dateIso = "overdue",
+                    label = "Overdue · ${overdueItems.size}",
+                    isToday = false,
+                    isOverdue = true
+                )
+            )
+            built.addAll(overdueItems)
+        }
         for ((dateIso, items) in dayBuckets) {
             val sortedItems = items.sortedWith(
                 compareBy<WidgetRow.EntryItem>(
@@ -122,7 +230,12 @@ private class ScheduleWidgetFactory(
             is WidgetRow.DayHeader -> {
                 val rv = RemoteViews(context.packageName, R.layout.widget_item_day_header)
                 rv.setTextViewText(R.id.widget_day_label, row.label)
-                val colorRes = if (row.isToday) R.color.event_color else R.color.text_secondary
+                val colorRes = when {
+                    row.isPastObs -> R.color.obs_color
+                    row.isOverdue -> R.color.overdue_color
+                    row.isToday -> R.color.event_color
+                    else -> R.color.text_secondary
+                }
                 rv.setTextColor(R.id.widget_day_label, ContextCompat.getColor(context, colorRes))
                 rv
             }
@@ -131,10 +244,11 @@ private class ScheduleWidgetFactory(
                 val entry = row.entry
                 val rv = RemoteViews(context.packageName, R.layout.widget_item_entry)
 
-                val bgRes = when (entry.type) {
-                    EntryType.EVENT -> R.drawable.widget_event_pill
-                    EntryType.TASK -> R.drawable.widget_task_pill
-                    EntryType.OBSERVATION -> R.drawable.widget_obs_pill
+                val bgRes = when {
+                    row.isOverdue -> R.drawable.widget_overdue_pill
+                    entry.type == EntryType.EVENT -> R.drawable.widget_event_pill
+                    entry.type == EntryType.TASK -> R.drawable.widget_task_pill
+                    else -> R.drawable.widget_obs_pill
                 }
                 rv.setInt(R.id.widget_entry_root, "setBackgroundResource", bgRes)
 
@@ -172,6 +286,12 @@ private class ScheduleWidgetFactory(
                 val displayText = buildString {
                     append(entry.text.ifBlank { "(Empty)" })
                     if (entry.isRecurring()) append(" ↻")
+                    if (row.isOverdue || row.isPastObs) {
+                        val parsed = try { LocalDate.parse(row.displayDate) } catch (_: Exception) { null }
+                        val shortDate = parsed?.format(shortDateFormatter) ?: row.displayDate
+                        append(" · ")
+                        append(shortDate)
+                    }
                 }
                 rv.setTextViewText(R.id.widget_entry_text, displayText)
 

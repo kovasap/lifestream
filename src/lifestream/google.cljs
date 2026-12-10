@@ -13,6 +13,9 @@
 (def ^:private tasks-readonly-scope
   "https://www.googleapis.com/auth/tasks.readonly")
 
+(def ^:private calendar-readonly-scope
+  "https://www.googleapis.com/auth/calendar.readonly")
+
 (defn- escape-sheet-title [title]
   (str "'" (str/replace (or title default-sheet-title) #"'" "''") "'"))
 
@@ -137,6 +140,17 @@
   (request-oauth-token!
    {:client-id client-id
     :scope tasks-readonly-scope
+    :prompt ""
+    :include-granted? true
+    :on-success on-success
+    :on-error on-error}))
+
+(defn request-calendar-token!
+  "Requests incremental read-only access to Google Calendar only when importing events."
+  [{:keys [client-id on-success on-error]}]
+  (request-oauth-token!
+   {:client-id client-id
+    :scope calendar-readonly-scope
     :prompt ""
     :include-granted? true
     :on-success on-success
@@ -428,12 +442,10 @@
                         :title (or (:title item) "Untitled list")})
                      (or (:items res) []))))))
 
-(defn- fetch-tasks-page [tasks-token list-id page-token acc]
-  ;; Always include completed/hidden instances so Lifestream can infer repeating schedules
-  ;; from past occurrences; `model/convert-google-tasks` filters by `include-completed?`.
+(defn- fetch-tasks-page [tasks-token list-id query-params page-token acc max-items]
   (let [base (str "https://tasks.googleapis.com/tasks/v1/lists/"
                   (js/encodeURIComponent list-id)
-                  "/tasks?maxResults=100&showCompleted=true&showHidden=true")
+                  "/tasks?maxResults=100&" query-params)
         url (if (str/blank? page-token)
               base
               (str base "&pageToken=" (js/encodeURIComponent page-token)))]
@@ -442,9 +454,75 @@
                  (let [items (remove :deleted (or (:items res) []))
                        next-acc (into acc items)
                        next-token (:nextPageToken res)]
-                   (if (and (not (str/blank? next-token)) (< (count next-acc) 2000))
-                     (fetch-tasks-page tasks-token list-id next-token next-acc)
+                   (if (and (not (str/blank? next-token)) (< (count next-acc) max-items))
+                     (fetch-tasks-page tasks-token list-id query-params next-token next-acc max-items)
                      next-acc)))))))
 
-(defn fetch-tasks-in-list! [tasks-token list-id _include-completed?]
-  (fetch-tasks-page tasks-token list-id nil []))
+(defn fetch-tasks-in-list!
+  "Fetches all active tasks PLUS completed/hidden/assigned history so Lifestream can infer
+   and recover repeating cadences even in large multi-year lists without truncating active items."
+  [tasks-token list-id _include-completed?]
+  (-> (js/Promise.all
+       #js [(fetch-tasks-page tasks-token list-id "showCompleted=false&showHidden=false&showAssigned=true" nil [] 2000)
+            (fetch-tasks-page tasks-token list-id "showCompleted=true&showHidden=true&showAssigned=true" nil [] 5000)])
+      (.then (fn [pair]
+               (let [active (aget pair 0)
+                     all-items (aget pair 1)
+                     by-id (reduce (fn [m item]
+                                     (if-let [id (:id item)]
+                                       (assoc m id item)
+                                       m))
+                                   {}
+                                   (concat all-items active))]
+                 (vec (vals by-id)))))))
+
+(defn fetch-tasks-across-lists!
+  "Fetches tasks across all given Google Task lists, returning Takeout-shaped {:items [{:title :items}]}."
+  [tasks-token lists include-completed?]
+  (-> (js/Promise.all
+       (clj->js
+        (mapv (fn [lst]
+                (-> (fetch-tasks-in-list! tasks-token (:id lst) include-completed?)
+                    (.then (fn [items]
+                             {:kind "tasks#tasks"
+                              :id (:id lst)
+                              :title (:title lst)
+                              :items items}))))
+              lists)))
+      (.then (fn [arr]
+               {:kind "tasks#taskLists"
+                :items (vec arr)}))))
+
+;; --- Google Calendar API v3 Client (Import) ---
+
+(defn fetch-calendar-list! [calendar-token]
+  (-> (api-fetch calendar-token "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=100" {})
+      (.then (fn [res]
+               (mapv (fn [item]
+                       {:id (:id item)
+                        :summary (or (:summaryOverride item) (:summary item) (:id item) "Calendar")
+                        :primary? (boolean (:primary item))})
+                     (or (:items res) []))))))
+
+(defn- fetch-calendar-events-page [calendar-token calendar-id time-min-iso page-token acc]
+  (let [base (str "https://www.googleapis.com/calendar/v3/calendars/"
+                  (js/encodeURIComponent calendar-id)
+                  "/events?maxResults=250&showDeleted=false"
+                  (when-not (str/blank? time-min-iso)
+                    (str "&timeMin=" (js/encodeURIComponent (str time-min-iso "T00:00:00Z")))))
+        url (if (str/blank? page-token)
+              base
+              (str base "&pageToken=" (js/encodeURIComponent page-token)))]
+    (-> (api-fetch calendar-token url {})
+        (.then (fn [res]
+                 (let [items (remove #(= "cancelled" (:status %)) (or (:items res) []))
+                       next-acc (into acc items)
+                       next-token (:nextPageToken res)]
+                   (if (and (not (str/blank? next-token)) (< (count next-acc) 2500))
+                     (fetch-calendar-events-page calendar-token calendar-id time-min-iso next-token next-acc)
+                     next-acc)))))))
+
+(defn fetch-calendar-events!
+  "Fetches Google Calendar events (with singleEvents=false so recurring series keep their RRULEs)."
+  [calendar-token calendar-id time-min-iso]
+  (fetch-calendar-events-page calendar-token calendar-id time-min-iso nil []))

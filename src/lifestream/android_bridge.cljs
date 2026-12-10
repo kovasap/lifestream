@@ -30,6 +30,9 @@
 (defn gtasks-load-lists! [] (call-native! "loadGoogleTaskLists"))
 (defn gtasks-import! [list-id list-name include-completed?]
   (call-native! "importGoogleTasks" (str list-id) (str (or list-name "")) (boolean include-completed?)))
+(defn gcal-load-calendars! [] (call-native! "loadGoogleCalendars"))
+(defn gcal-import! [calendar-id calendar-name range-min-date]
+  (call-native! "importGoogleCalendarEvents" (str calendar-id) (str (or calendar-name "")) (str (or range-min-date ""))))
 
 (defn entries->json [entries]
   (.stringify
@@ -124,20 +127,45 @@
     (gobj/set receiver "receiveImportedTasks"
               (fn [json-str list-name include-completed]
                 (try
-                  (let [tasks (js->clj (.parse js/JSON json-str) :keywordize-keys true)]
-                    (dispatch! [[:gtasks/import-completed {:tasks tasks
-                                                           :list-name list-name
-                                                           :include-completed? (boolean include-completed)}]]))
+                  (let [parsed (js->clj (.parse js/JSON json-str) :keywordize-keys true)]
+                    (if (map? parsed)
+                      (dispatch! [[:gtasks/import-completed {:takeout parsed
+                                                             :list-name list-name
+                                                             :include-completed? (boolean include-completed)}]])
+                      (dispatch! [[:gtasks/import-completed {:tasks parsed
+                                                             :list-name list-name
+                                                             :include-completed? (boolean include-completed)}]])))
                   (catch :default e
                     (dispatch! [[:gtasks/error (or (.-message e) "Failed to parse imported tasks.")]])))))
     (gobj/set receiver "receiveTasksError"
               (fn [msg]
                 (dispatch! [[:gtasks/error (or msg "Google Tasks import failed.")]])))
+    (gobj/set receiver "receiveCalendarList"
+              (fn [json-str]
+                (try
+                  (let [cals (js->clj (.parse js/JSON json-str) :keywordize-keys true)]
+                    (dispatch! [[:gcal/calendars-loaded {:calendars cals}]]))
+                  (catch :default e
+                    (dispatch! [[:gcal/error (or (.-message e) "Failed to parse Google Calendars.")]])))))
+    (gobj/set receiver "receiveImportedCalendarEvents"
+              (fn [json-str calendar-name range-min-date]
+                (try
+                  (let [events (js->clj (.parse js/JSON json-str) :keywordize-keys true)
+                        min-d (when (and (string? range-min-date) (not (str/blank? range-min-date)))
+                                range-min-date)]
+                    (dispatch! [[:gcal/events-loaded {:events events
+                                                      :calendar-name calendar-name
+                                                      :range-min-date min-d}]]))
+                  (catch :default e
+                    (dispatch! [[:gcal/error (or (.-message e) "Failed to parse imported calendar events.")]])))))
+    (gobj/set receiver "receiveCalendarError"
+              (fn [msg]
+                (dispatch! [[:gcal/error (or msg "Google Calendar import failed.")]])))
     (gobj/set receiver "scrollFocusedIntoView"
               (fn []
                 (when-let [el (.-activeElement js/document)]
                   (let [target (or (when (fn? (.-closest el))
-                                     (.closest el ".entry-card.is-expanded, .composer-card"))
+                                     (.closest el ".entry-row-wrap, .composer-card"))
                                    el)]
                     (when (and target (fn? (.-scrollIntoView target)))
                       (.scrollIntoView target (clj->js {"block" "center"
@@ -149,7 +177,7 @@
                              (let [tag (some-> (.-tagName el) (.toUpperCase))]
                                (when (contains? #{"INPUT" "TEXTAREA"} tag)
                                  (let [target (or (when (fn? (.-closest el))
-                                                    (.closest el ".entry-card.is-expanded, .composer-card"))
+                                                    (.closest el ".entry-row-wrap, .composer-card"))
                                                   el)]
                                    (when (and target (fn? (.-scrollIntoView target)))
                                      (.scrollIntoView target (clj->js {"block" "center"

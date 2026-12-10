@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingSelectEntryId: String? = null
     private var pendingOpenComposer = false
     private var cachedTasksToken: String? = null
+    private var cachedCalendarToken: String? = null
 
     private val authResolutionLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -74,6 +75,20 @@ class MainActivity : AppCompatActivity() {
             }
             is ResolutionOutcome.Failed -> {
                 pushTasksErrorToWeb(parsed.message)
+            }
+        }
+    }
+
+    private val calendarAuthResolutionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        when (val parsed = GoogleAuthManager.parseResolutionResult(this, result.resultCode, result.data)) {
+            is ResolutionOutcome.Authorized -> {
+                cachedCalendarToken = parsed.accessToken
+                fetchGoogleCalendarsWithToken(parsed.accessToken)
+            }
+            is ResolutionOutcome.Failed -> {
+                pushCalendarErrorToWeb(parsed.message)
             }
         }
     }
@@ -459,6 +474,16 @@ class MainActivity : AppCompatActivity() {
         fun importGoogleTasks(listId: String, listName: String, includeCompleted: Boolean) {
             runOnUiThread { runGoogleTasksImport(listId, listName, includeCompleted) }
         }
+
+        @JavascriptInterface
+        fun loadGoogleCalendars() {
+            runOnUiThread { startGoogleCalendarLoadList() }
+        }
+
+        @JavascriptInterface
+        fun importGoogleCalendarEvents(calendarId: String, calendarName: String, rangeMinDate: String) {
+            runOnUiThread { runGoogleCalendarImport(calendarId, calendarName, rangeMinDate) }
+        }
     }
 
     private fun pushTasksErrorToWeb(message: String) {
@@ -526,6 +551,80 @@ class MainActivity : AppCompatActivity() {
                 )
             } catch (e: Exception) {
                 pushTasksErrorToWeb(e.message ?: "Failed to import tasks from Google Tasks.")
+            }
+        }
+    }
+
+    private fun pushCalendarErrorToWeb(message: String) {
+        val quoted = JSONObject.quote(message)
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.lifestreamBridge && window.lifestreamBridge.receiveCalendarError($quoted);",
+                null
+            )
+        }
+    }
+
+    private fun startGoogleCalendarLoadList() {
+        scope.launch {
+            try {
+                when (val outcome = GoogleAuthManager.authorizeCalendar(this@MainActivity)) {
+                    is AuthOutcome.Authorized -> {
+                        cachedCalendarToken = outcome.accessToken
+                        fetchGoogleCalendarsWithToken(outcome.accessToken)
+                    }
+                    is AuthOutcome.NeedsResolution -> {
+                        val req = IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
+                        calendarAuthResolutionLauncher.launch(req)
+                    }
+                }
+            } catch (e: Exception) {
+                pushCalendarErrorToWeb(GoogleAuthManager.formatAuthException(this@MainActivity, e))
+            }
+        }
+    }
+
+    private fun fetchGoogleCalendarsWithToken(token: String) {
+        scope.launch {
+            try {
+                val calsJson = withContext(Dispatchers.IO) {
+                    GoogleSheetsClient.fetchCalendarListJson(token)
+                }
+                val quoted = JSONObject.quote(calsJson)
+                webView.evaluateJavascript(
+                    "window.lifestreamBridge && window.lifestreamBridge.receiveCalendarList($quoted);",
+                    null
+                )
+            } catch (e: Exception) {
+                pushCalendarErrorToWeb(e.message ?: "Failed to load Google Calendars.")
+            }
+        }
+    }
+
+    private fun runGoogleCalendarImport(calendarId: String, calendarName: String, rangeMinDate: String) {
+        val token = cachedCalendarToken
+        if (token.isNullOrBlank()) {
+            pushCalendarErrorToWeb("Google Calendar authorization expired. Please retry.")
+            return
+        }
+        scope.launch {
+            try {
+                val eventsJson = withContext(Dispatchers.IO) {
+                    GoogleSheetsClient.fetchCalendarEventsJson(
+                        token,
+                        calendarId,
+                        rangeMinDate.takeIf { it.isNotBlank() }
+                    )
+                }
+                val qEvents = JSONObject.quote(eventsJson)
+                val qName = JSONObject.quote(calendarName)
+                val qMin = JSONObject.quote(rangeMinDate)
+                webView.evaluateJavascript(
+                    "window.lifestreamBridge && window.lifestreamBridge.receiveImportedCalendarEvents($qEvents, $qName, $qMin);",
+                    null
+                )
+            } catch (e: Exception) {
+                pushCalendarErrorToWeb(e.message ?: "Failed to import events from Google Calendar.")
             }
         }
     }

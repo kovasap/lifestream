@@ -139,6 +139,8 @@ data class Entry(
 
         private val VALID_RECURRENCES = setOf("daily", "weekdays", "weekly", "monthly", "yearly")
         private val WEEKDAY_ORDER = listOf("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+        private val CUSTOM_REC_REGEX = Regex("^every:(\\d{1,2})([dwmy])(?::([a-z0-9,-]+))?$")
+        private val NTH_WD_REGEX = Regex("^(-1|[1-5])(sun|mon|tue|wed|thu|fri|sat)$")
         private val TIME_REGEX = Regex("^(\\d{1,2}):(\\d{2})(?::\\d{2})?$")
         private val SLASH_YMD = Regex("^(\\d{4})/(\\d{1,2})/(\\d{1,2})$")
         private val SLASH_MDY = Regex("^(\\d{1,2})/(\\d{1,2})/(\\d{4})$")
@@ -192,6 +194,37 @@ data class Entry(
                 val canonical = WEEKDAY_ORDER.filter { it in selected }
                 return "days:${canonical.joinToString(",")}"
             }
+            CUSTOM_REC_REGEX.matchEntire(s)?.let { m ->
+                val n = m.groupValues[1].toIntOrNull() ?: return ""
+                if (n !in 1..99) return ""
+                val unit = m.groupValues[2]
+                val spec = m.groupValues[3]
+                return when (unit) {
+                    "d" -> if (n == 1) "daily" else "every:${n}d"
+                    "w" -> {
+                        val selected = if (spec.isEmpty()) emptySet() else spec.split(",")
+                            .map { it.trim() }.filter { it in WEEKDAY_ORDER }.toSet()
+                        val canonical = WEEKDAY_ORDER.filter { it in selected }
+                        when {
+                            n == 1 && canonical.isEmpty() -> "weekly"
+                            n == 1 && selected == setOf("mon", "tue", "wed", "thu", "fri") -> "weekdays"
+                            n == 1 && selected.size == 7 -> "daily"
+                            n == 1 -> "days:${canonical.joinToString(",")}"
+                            canonical.isEmpty() -> "every:${n}w"
+                            else -> "every:${n}w:${canonical.joinToString(",")}"
+                        }
+                    }
+                    "m" -> {
+                        if (spec.isEmpty()) return if (n == 1) "monthly" else "every:${n}m"
+                        val dom = spec.toIntOrNull()
+                        if (dom != null && dom in 1..31) return "every:${n}m:$dom"
+                        val nthM = NTH_WD_REGEX.matchEntire(spec) ?: return ""
+                        "every:${n}m:${nthM.groupValues[1]}${nthM.groupValues[2]}"
+                    }
+                    "y" -> if (n == 1) "yearly" else "every:${n}y"
+                    else -> ""
+                }
+            }
             return ""
         }
 
@@ -233,6 +266,26 @@ data class Entry(
             }
         }
 
+        private fun weekdaySunZero(date: LocalDate): Int =
+            if (date.dayOfWeek.value == 7) 0 else date.dayOfWeek.value
+
+        private fun nthWeekdayDayOfMonth(year: Int, month: Int, nth: Int, wdKey: String): Int? {
+            val wdIdx = WEEKDAY_ORDER.indexOf(wdKey)
+            if (wdIdx < 0) return null
+            val dim = YearMonth.of(year, month).lengthOfMonth()
+            return if (nth == -1) {
+                val lastWd = weekdaySunZero(LocalDate.of(year, month, dim))
+                dim - ((lastWd - wdIdx + 7) % 7)
+            } else if (nth in 1..5) {
+                val firstWd = weekdaySunZero(LocalDate.of(year, month, 1))
+                val firstMatch = 1 + ((wdIdx - firstWd + 7) % 7)
+                val dom = firstMatch + (nth - 1) * 7
+                if (dom <= dim) dom else null
+            } else {
+                null
+            }
+        }
+
         fun recurrenceMatches(startIso: String, recurrence: String, targetIso: String): Boolean {
             val rec = normalizeRecurrence(recurrence)
             val start = try { LocalDate.parse(startIso) } catch (_: Exception) { return false }
@@ -242,6 +295,51 @@ data class Entry(
             if (rec.startsWith("days:")) {
                 val allowed = rec.substring(5).split(",").toSet()
                 return dayOfWeekKey(target) in allowed
+            }
+            CUSTOM_REC_REGEX.matchEntire(rec)?.let { m ->
+                val n = m.groupValues[1].toIntOrNull() ?: return false
+                val unit = m.groupValues[2]
+                val spec = m.groupValues[3]
+                return when (unit) {
+                    "d" -> {
+                        val days = target.toEpochDay() - start.toEpochDay()
+                        days >= 0 && (days % n == 0L)
+                    }
+                    "w" -> {
+                        val startSun = start.toEpochDay() - weekdaySunZero(start)
+                        val targetSun = target.toEpochDay() - weekdaySunZero(target)
+                        val weeksApart = (targetSun - startSun) / 7L
+                        if (weeksApart < 0 || weeksApart % n != 0L) return false
+                        if (spec.isEmpty()) {
+                            target.dayOfWeek == start.dayOfWeek
+                        } else {
+                            dayOfWeekKey(target) in spec.split(",").toSet()
+                        }
+                    }
+                    "m" -> {
+                        val monthsApart = (target.year - start.year) * 12 + (target.monthValue - start.monthValue)
+                        if (monthsApart < 0 || monthsApart % n != 0) return false
+                        val dim = YearMonth.of(target.year, target.monthValue).lengthOfMonth()
+                        val dom = spec.toIntOrNull()
+                        if (spec.isEmpty()) {
+                            target.dayOfMonth == min(start.dayOfMonth, dim)
+                        } else if (dom != null) {
+                            target.dayOfMonth == min(dom, dim)
+                        } else {
+                            val nthM = NTH_WD_REGEX.matchEntire(spec) ?: return false
+                            val nthVal = nthM.groupValues[1].toInt()
+                            val wdKey = nthM.groupValues[2]
+                            target.dayOfMonth == nthWeekdayDayOfMonth(target.year, target.monthValue, nthVal, wdKey)
+                        }
+                    }
+                    "y" -> {
+                        val yearsApart = target.year - start.year
+                        if (yearsApart < 0 || yearsApart % n != 0) return false
+                        val dim = YearMonth.of(target.year, target.monthValue).lengthOfMonth()
+                        target.monthValue == start.monthValue && target.dayOfMonth == min(start.dayOfMonth, dim)
+                    }
+                    else -> false
+                }
             }
             return when (rec) {
                 "daily" -> true

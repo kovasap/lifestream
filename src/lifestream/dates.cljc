@@ -193,6 +193,30 @@
                   :else h)]
         (str h12 ":" ms " " period)))))
 
+(defn parse-iso-datetime-local
+  "Parses an RFC 3339 dateTime string (e.g. '2026-12-10T14:30:00-08:00' or '...Z')
+   into {:date 'YYYY-MM-DD' :time 'HH:MM'}. Preserves explicit local offsets as-is;
+   converts UTC 'Z' timestamps to local time in CLJS."
+  [dt-str]
+  (when (string? dt-str)
+    (let [s (str/trim dt-str)]
+      (cond
+        #?@(:cljs
+            [(and (str/ends-with? (str/upper-case s) "Z")
+                  (re-find #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}" s))
+             (let [d (js/Date. s)]
+               (if (js/isNaN (.getTime d))
+                 nil
+                 {:date (format-date {:year (.getFullYear d)
+                                      :month (inc (.getMonth d))
+                                      :day (.getDate d)})
+                  :time (str (pad2 (.getHours d)) ":" (pad2 (.getMinutes d)))}))])
+
+        :else
+        (when-let [[_ d-part t-part] (re-find #"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})" s)]
+          (when (valid-date? d-part)
+            {:date d-part :time (normalize-time t-part)}))))))
+
 (defn today-iso []
   #?(:clj (str (java.time.LocalDate/now))
      :cljs (let [d (js/Date.)]
@@ -211,7 +235,7 @@
              (str (pad2 (.getHours d)) ":" (pad2 (.getMinutes d))))))
 
 (def recurrence-options
-  ["" "daily" "weekdays" "weekly" "custom-days" "monthly" "yearly"])
+  ["" "daily" "weekdays" "weekly" "custom-days" "monthly" "yearly" "custom"])
 
 (def recurrence-labels
   {"" "Does not repeat"
@@ -220,7 +244,18 @@
    "weekly" "Weekly"
    "custom-days" "Specific days…"
    "monthly" "Monthly"
-   "yearly" "Yearly"})
+   "yearly" "Yearly"
+   "custom" "Custom…"})
+
+(def nth-weekday-options
+  [[1 "1st"]
+   [2 "2nd"]
+   [3 "3rd"]
+   [4 "4th"]
+   [-1 "Last"]])
+
+(def ^:private nth-weekday-labels
+  {1 "1st" 2 "2nd" 3 "3rd" 4 "4th" 5 "5th" -1 "last"})
 
 (def weekday-keys
   ["sun" "mon" "tue" "wed" "thu" "fri" "sat"])
@@ -270,20 +305,128 @@
       ""
       (str "days:" (str/join "," valid)))))
 
+(defn nth-weekday-day-of-month
+  "Returns the day-of-month (1..31) for the `nth` (1..5 or -1 for last) `wd-key`
+   in `(year, month)`, or nil if it does not exist."
+  [year month nth-val wd-key]
+  (when-let [wd-idx (get weekday-key-order wd-key)]
+    (let [dim (days-in-month year month)]
+      (if (= nth-val -1)
+        (let [last-wd (weekday-index (format-date {:year year :month month :day dim}))]
+          (- dim (mod (- last-wd wd-idx) 7)))
+        (when (and (integer? nth-val) (<= 1 nth-val 5))
+          (let [first-wd (weekday-index (format-date {:year year :month month :day 1}))
+                first-match (inc (mod (- wd-idx first-wd) 7))
+                dom (+ first-match (* (dec nth-val) 7))]
+            (when (<= dom dim) dom)))))))
+
+(defn parse-custom-recurrence
+  "Parses a custom recurrence string 'every:<N><unit>[:<spec>]' into a map:
+   - {:interval N :unit :days}
+   - {:interval N :unit :weeks :days #{\"sun\" ...}}
+   - {:interval N :unit :months :month-mode :day-of-month :day 4} (or :day nil)
+   - {:interval N :unit :months :month-mode :nth-weekday :nth 1 :weekday \"sat\"}
+   - {:interval N :unit :years}
+   Returns nil if `r` is not an `every:` rule."
+  [r]
+  (when (string? r)
+    (let [s (str/lower-case (str/trim r))]
+      (when-let [[_ n-str u-str spec] (re-matches #"^every:(\d{1,2})([dwmy])(?::([a-z0-9,-]+))?$" s)]
+        (let [n (parse-int n-str)]
+          (when (and n (<= 1 n 99))
+            (case u-str
+              "d" {:interval n :unit :days}
+
+              "w" (let [days (if (str/blank? spec)
+                               #{}
+                               (->> (str/split spec #",")
+                                    (map str/trim)
+                                    (filter #(contains? weekday-key-order %))
+                                    set))]
+                    {:interval n :unit :weeks :days days})
+
+              "m" (cond
+                    (str/blank? spec)
+                    {:interval n :unit :months :month-mode :day-of-month :day nil}
+
+                    (re-matches #"^\d{1,2}$" spec)
+                    (let [d (parse-int spec)]
+                      (when (and d (<= 1 d 31))
+                        {:interval n :unit :months :month-mode :day-of-month :day d}))
+
+                    :else
+                    (when-let [[_ nth-s wd] (re-matches #"^(-1|[1-5])(sun|mon|tue|wed|thu|fri|sat)$" spec)]
+                      {:interval n :unit :months :month-mode :nth-weekday
+                       :nth (parse-int nth-s) :weekday wd}))
+
+              "y" {:interval n :unit :years}
+
+              nil)))))))
+
+(defn format-custom-recurrence
+  "Formats a custom recurrence map into its canonical storage string."
+  [{:keys [interval unit days month-mode day nth weekday]}]
+  (let [n (min 99 (max 1 (or (when (number? interval) (int interval))
+                             (parse-int (str interval))
+                             1)))]
+    (case unit
+      :days
+      (if (= n 1) "daily" (str "every:" n "d"))
+
+      :weeks
+      (let [valid-days (->> (or days #{})
+                            (map #(str/lower-case (str/trim (str %))))
+                            (filter #(contains? weekday-key-order %))
+                            distinct
+                            (sort-by weekday-key-order)
+                            vec)
+            day-set (set valid-days)]
+        (cond
+          (and (= n 1) (empty? valid-days)) "weekly"
+          (and (= n 1) (= day-set #{"mon" "tue" "wed" "thu" "fri"})) "weekdays"
+          (and (= n 1) (= (count day-set) 7)) "daily"
+          (= n 1) (str "days:" (str/join "," valid-days))
+          (empty? valid-days) (str "every:" n "w")
+          :else (str "every:" n "w:" (str/join "," valid-days))))
+
+      :months
+      (if (= month-mode :nth-weekday)
+        (let [safe-nth (if (contains? #{1 2 3 4 5 -1} nth) nth 1)
+              safe-wd (if (contains? weekday-key-order weekday) weekday "mon")]
+          (str "every:" n "m:" safe-nth safe-wd))
+        (let [safe-day (when-let [d (or (when (number? day) (int day)) (parse-int (str day)))]
+                         (when (<= 1 d 31) d))]
+          (cond
+            (and (= n 1) (nil? safe-day)) "monthly"
+            (some? safe-day) (str "every:" n "m:" safe-day)
+            :else (str "every:" n "m"))))
+
+      :years
+      (if (= n 1) "yearly" (str "every:" n "y"))
+
+      "")))
+
+(defn custom-recurrence? [r]
+  (boolean (parse-custom-recurrence r)))
+
 (defn normalize-recurrence [r]
   (let [s (if (string? r) (str/lower-case (str/trim r)) "")]
     (cond
       (contains? #{"daily" "weekdays" "weekly" "monthly" "yearly"} s) s
       (str/starts-with? s "days:") (format-recurrence-days (parse-recurrence-days s))
+      (str/starts-with? s "every:") (if-let [parsed (parse-custom-recurrence s)]
+                                      (format-custom-recurrence parsed)
+                                      "")
       :else "")))
 
 (defn recurrence-select-value
   "Maps a stored recurrence value to the <select> dropdown option key."
   [r]
   (let [norm (normalize-recurrence r)]
-    (if (custom-days-recurrence? norm)
-      "custom-days"
-      norm)))
+    (cond
+      (custom-days-recurrence? norm) "custom-days"
+      (custom-recurrence? norm) "custom"
+      :else norm)))
 
 (defn format-recurrence-label
   "Returns a human-readable badge label for any recurrence rule."
@@ -291,12 +434,42 @@
   (let [norm (normalize-recurrence r)]
     (cond
       (str/blank? norm) ""
+
       (custom-days-recurrence? norm)
       (->> (parse-recurrence-days norm)
            (sort-by weekday-key-order)
            (map weekday-short-by-key)
            (str/join ", "))
+
+      (custom-recurrence? norm)
+      (let [{:keys [interval unit days month-mode day nth weekday]} (parse-custom-recurrence norm)]
+        (case unit
+          :days (str "Every " interval " days")
+          :weeks
+          (if (seq days)
+            (let [ds (->> days (sort-by weekday-key-order) (map weekday-short-by-key) (str/join ", "))]
+              (str "Every " interval " wks (" ds ")"))
+            (str "Every " interval " weeks"))
+          :months
+          (let [prefix (if (= interval 1) "Monthly" (str "Every " interval " mos"))]
+            (cond
+              (= month-mode :nth-weekday)
+              (str prefix " (" (get nth-weekday-labels nth (str nth)) " "
+                   (get weekday-short-by-key weekday weekday) ")")
+
+              (some? day)
+              (str prefix " (day " day ")")
+
+              :else
+              (if (= interval 1) "Monthly" (str "Every " interval " months"))))
+          :years (str "Every " interval " years")
+          norm))
+
       :else (get recurrence-labels norm norm))))
+
+(defn- week-sunday-epoch [iso]
+  (when-let [z (iso->days iso)]
+    (- z (weekday-index iso))))
 
 (defn recurrence-matches?
   "Returns true if an entry starting on `start-iso` with `recurrence` occurs on `target-iso`."
@@ -315,6 +488,42 @@
       (custom-days-recurrence? rec)
       (contains? (parse-recurrence-days rec) (weekday-key target-iso))
 
+      (custom-recurrence? rec)
+      (let [{:keys [interval unit days month-mode day nth weekday]} (parse-custom-recurrence rec)
+            {sy :year sm :month sd :day} (parse-date start-iso)
+            {ty :year tm :month td :day} (parse-date target-iso)]
+        (case unit
+          :days
+          (zero? (rem (diff-days start-iso target-iso) interval))
+
+          :weeks
+          (let [weeks-apart (quot (- (week-sunday-epoch target-iso)
+                                     (week-sunday-epoch start-iso))
+                                  7)]
+            (and (>= weeks-apart 0)
+                 (zero? (rem weeks-apart interval))
+                 (if (seq days)
+                   (contains? days (weekday-key target-iso))
+                   (= (weekday-index start-iso) (weekday-index target-iso)))))
+
+          :months
+          (let [months-apart (+ (* (- ty sy) 12) (- tm sm))]
+            (and (>= months-apart 0)
+                 (zero? (rem months-apart interval))
+                 (if (= month-mode :nth-weekday)
+                   (= td (nth-weekday-day-of-month ty tm nth weekday))
+                   (let [target-dom (or day sd)]
+                     (= td (min target-dom (days-in-month ty tm)))))))
+
+          :years
+          (let [years-apart (- ty sy)]
+            (and (>= years-apart 0)
+                 (zero? (rem years-apart interval))
+                 (= sm tm)
+                 (= td (min sd (days-in-month ty tm)))))
+
+          false))
+
       :else
       (let [{sy :year sm :month sd :day} (parse-date start-iso)
             {ty :year tm :month td :day} (parse-date target-iso)]
@@ -325,3 +534,110 @@
           "monthly" (= td (min sd (days-in-month ty tm)))
           "yearly" (and (= sm tm) (= td (min sd (days-in-month ty tm))))
           false)))))
+
+(defn- add-months-ym [y m delta]
+  (let [total (+ (* y 12) (dec m) delta)
+        ny (quot total 12)
+        nm (inc (mod total 12))]
+    {:year ny :month nm}))
+
+(defn next-matching-recurrence-date
+  "Advances `start-iso` to the first date >= `min-iso` that matches `recurrence`.
+   Returns `start-iso` unchanged if it is already >= `min-iso` or non-recurring."
+  [start-iso recurrence min-iso]
+  (let [rec (normalize-recurrence recurrence)]
+    (cond
+      (or (str/blank? rec)
+          (not (valid-date? start-iso))
+          (not (valid-date? min-iso))
+          (not (neg? (compare start-iso min-iso))))
+      start-iso
+
+      (= rec "daily")
+      min-iso
+
+      (or (= rec "weekdays") (= rec "weekly") (custom-days-recurrence? rec))
+      (or (some (fn [offset]
+                  (let [cand (add-days min-iso offset)]
+                    (when (recurrence-matches? start-iso rec cand) cand)))
+                (range 0 8))
+          min-iso)
+
+      (= rec "monthly")
+      (let [{sd :day} (parse-date start-iso)
+            {my :year mm :month} (parse-date min-iso)
+            cand1 (format-date {:year my :month mm :day (min sd (days-in-month my mm))})]
+        (if (neg? (compare cand1 min-iso))
+          (let [{ny :year nm :month} (add-months-ym my mm 1)]
+            (format-date {:year ny :month nm :day (min sd (days-in-month ny nm))}))
+          cand1))
+
+      (= rec "yearly")
+      (let [{sm :month sd :day} (parse-date start-iso)
+            {my :year} (parse-date min-iso)
+            cand1 (format-date {:year my :month sm :day (min sd (days-in-month my sm))})]
+        (if (neg? (compare cand1 min-iso))
+          (let [ny (inc my)]
+            (format-date {:year ny :month sm :day (min sd (days-in-month ny sm))}))
+          cand1))
+
+      (custom-recurrence? rec)
+      (let [{:keys [interval unit days month-mode day nth weekday]} (parse-custom-recurrence rec)]
+        (case unit
+          :days
+          (let [diff (diff-days start-iso min-iso)
+                r (mod diff interval)
+                add-d (if (zero? r) 0 (- interval r))]
+            (add-days min-iso add-d))
+
+          :weeks
+          (let [start-sun (week-sunday-epoch start-iso)
+                min-sun (week-sunday-epoch min-iso)
+                w-diff (quot (- min-sun start-sun) 7)
+                r (mod w-diff interval)
+                first-w (if (zero? r) w-diff (+ w-diff (- interval r)))
+                find-in-week (fn [w]
+                               (let [sun-z (+ start-sun (* w 7))]
+                                 (some (fn [d-off]
+                                         (let [cand (days->iso (+ sun-z d-off))]
+                                           (when (and (not (neg? (compare cand min-iso)))
+                                                      (recurrence-matches? start-iso rec cand))
+                                             cand)))
+                                       (range 0 7))))]
+            (or (find-in-week first-w)
+                (find-in-week (+ first-w interval))
+                min-iso))
+
+          :months
+          (let [{sy :year sm :month sd :day} (parse-date start-iso)
+                {my :year mm :month} (parse-date min-iso)
+                m-diff (+ (* (- my sy) 12) (- mm sm))
+                r (mod m-diff interval)
+                first-m (if (zero? r) m-diff (+ m-diff (- interval r)))
+                cand-for-m (fn [m-off]
+                             (let [{cy :year cm :month} (add-months-ym sy sm m-off)
+                                   dom (if (= month-mode :nth-weekday)
+                                         (nth-weekday-day-of-month cy cm nth weekday)
+                                         (min (or day sd) (days-in-month cy cm)))]
+                               (when dom
+                                 (let [iso (format-date {:year cy :month cm :day dom})]
+                                   (when (not (neg? (compare iso min-iso))) iso)))))]
+            (or (some #(cand-for-m (+ first-m (* % interval))) (range 0 12))
+                min-iso))
+
+          :years
+          (let [{sy :year sm :month sd :day} (parse-date start-iso)
+                {my :year} (parse-date min-iso)
+                y-diff (- my sy)
+                r (mod y-diff interval)
+                first-y (+ sy (if (zero? r) y-diff (+ y-diff (- interval r))))
+                cand-for-y (fn [cy]
+                             (let [iso (format-date {:year cy :month sm :day (min sd (days-in-month cy sm))})]
+                               (when (not (neg? (compare iso min-iso))) iso)))]
+            (or (cand-for-y first-y)
+                (cand-for-y (+ first-y interval))
+                min-iso))
+
+          min-iso))
+
+      :else start-iso)))

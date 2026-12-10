@@ -12,7 +12,8 @@ import java.time.Instant
 data class AppSettings(
     val eventLeadMinutes: Int = 15,
     val taskNotifyHour: Int = 9,
-    val taskNotifyMinute: Int = 0
+    val taskNotifyMinute: Int = 0,
+    val widgetPastObsCount: Int = 4
 )
 
 /**
@@ -51,11 +52,19 @@ class LifestreamRepository(private val appContext: Context) {
             LifestreamWidgetProvider.notifyDataChanged(appContext)
         }
 
+    var widgetShowPastObservations: Boolean
+        get() = prefs.getBoolean(KEY_WIDGET_SHOW_PAST_OBS, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_WIDGET_SHOW_PAST_OBS, value).apply()
+            LifestreamWidgetProvider.notifyDataChanged(appContext)
+        }
+
     fun getSettings(): AppSettings {
         return AppSettings(
             eventLeadMinutes = prefs.getInt(KEY_EVENT_LEAD_MINUTES, 15),
             taskNotifyHour = prefs.getInt(KEY_TASK_NOTIFY_HOUR, 9),
-            taskNotifyMinute = prefs.getInt(KEY_TASK_NOTIFY_MINUTE, 0)
+            taskNotifyMinute = prefs.getInt(KEY_TASK_NOTIFY_MINUTE, 0),
+            widgetPastObsCount = prefs.getInt(KEY_WIDGET_PAST_OBS_COUNT, 4).coerceIn(1, 50)
         )
     }
 
@@ -64,8 +73,10 @@ class LifestreamRepository(private val appContext: Context) {
             .putInt(KEY_EVENT_LEAD_MINUTES, settings.eventLeadMinutes.coerceIn(0, 240))
             .putInt(KEY_TASK_NOTIFY_HOUR, settings.taskNotifyHour.coerceIn(0, 23))
             .putInt(KEY_TASK_NOTIFY_MINUTE, settings.taskNotifyMinute.coerceIn(0, 59))
+            .putInt(KEY_WIDGET_PAST_OBS_COUNT, settings.widgetPastObsCount.coerceIn(1, 50))
             .apply()
         NotificationScheduler.rescheduleAll(appContext, loadCachedEntries(), getSettings())
+        LifestreamWidgetProvider.notifyDataChanged(appContext)
     }
 
     fun loadCachedEntries(): List<Entry> {
@@ -218,6 +229,8 @@ class LifestreamRepository(private val appContext: Context) {
         private const val KEY_EVENT_LEAD_MINUTES = "event_lead_minutes"
         private const val KEY_TASK_NOTIFY_HOUR = "task_notify_hour"
         private const val KEY_TASK_NOTIFY_MINUTE = "task_notify_minute"
+        private const val KEY_WIDGET_SHOW_PAST_OBS = "widget_show_past_obs"
+        private const val KEY_WIDGET_PAST_OBS_COUNT = "widget_past_obs_count"
 
         const val ACTION_DATA_UPDATED = "com.lifestream.app.ACTION_DATA_UPDATED"
     }

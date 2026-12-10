@@ -13,7 +13,10 @@
 (defn- auto-resize-node! [node]
   (when node
     (set! (.. node -style -height) "auto")
-    (set! (.. node -style -height) (str (max 40 (.-scrollHeight node)) "px"))))
+    (let [min-h (if (and (.-classList node) (.contains (.-classList node) "inline-entry-textarea"))
+                  21
+                  40)]
+      (set! (.. node -style -height) (str (max min-h (.-scrollHeight node)) "px")))))
 
 (defn scroll-focused-into-view!
   "Scrolls the currently focused input/textarea (or its enclosing editor card) into the
@@ -22,13 +25,15 @@
   ([node]
    (when (and node (.-isConnected node))
      (let [target (or (when (fn? (.-closest node))
-                        (.closest node ".entry-card.is-expanded, .composer-card"))
+                        (.closest node ".entry-row-wrap, .composer-card"))
                       node)]
        (.scrollIntoView target (clj->js {"block" "center"
                                          "behavior" "smooth"}))))))
 
 (defn- focus-end-node! [node]
   (when node
+    ;; Resize synchronously before first paint so multi-line entries never flicker at 1 row
+    (auto-resize-node! node)
     (js/requestAnimationFrame
      (fn []
        (when (.-isConnected node)
@@ -197,14 +202,65 @@
                     (dispatch! [[:gtasks/error msg]]))}))
 
     :effect/gtasks-import
-    (let [[{:keys [tasks-token list-id list-name include-completed?]}] args]
-      (-> (google/fetch-tasks-in-list! tasks-token list-id include-completed?)
-          (.then (fn [tasks]
-                   (dispatch! [[:gtasks/import-completed {:tasks tasks
-                                                          :list-name list-name
-                                                          :include-completed? include-completed?}]])))
+    (let [[{:keys [tasks-token list-id list-name lists include-completed?]}] args]
+      (if (= list-id "__all__")
+        (-> (google/fetch-tasks-across-lists! tasks-token lists include-completed?)
+            (.then (fn [multi]
+                     (dispatch! [[:gtasks/import-completed {:takeout multi
+                                                            :list-name "All lists"
+                                                            :include-completed? include-completed?}]])))
+            (.catch (fn [err]
+                      (dispatch! [[:gtasks/error (or (.-message err) "Failed to fetch tasks from Google Tasks.")]]))))
+        (-> (google/fetch-tasks-in-list! tasks-token list-id include-completed?)
+            (.then (fn [tasks]
+                     (dispatch! [[:gtasks/import-completed {:tasks tasks
+                                                            :list-name list-name
+                                                            :include-completed? include-completed?}]])))
+            (.catch (fn [err]
+                      (dispatch! [[:gtasks/error (or (.-message err) "Failed to fetch tasks from Google Tasks.")]]))))))
+
+    :effect/gtasks-read-takeout-file
+    (let [[file] args]
+      (when file
+        (-> (.text file)
+            (.then (fn [txt]
+                     (let [parsed (js->clj (.parse js/JSON txt) :keywordize-keys true)]
+                       (dispatch! [[:gtasks/takeout-parsed {:takeout parsed
+                                                            :file-name (or (.-name file) "Tasks.json")}]]))))
+            (.catch (fn [err]
+                      (dispatch! [[:gtasks/error (str "Could not read Tasks.json: " (or (.-message err) "invalid JSON"))]]))))))
+
+    :effect/android-gcal-load-calendars
+    (android/gcal-load-calendars!)
+
+    :effect/android-gcal-import
+    (let [[{:keys [calendar-id calendar-name range-min-date]}] args]
+      (android/gcal-import! calendar-id calendar-name range-min-date))
+
+    :effect/gcal-load-calendars
+    (let [[{:keys [client-id]}] args]
+      (google/request-calendar-token!
+       {:client-id client-id
+        :on-success (fn [{:keys [access-token]}]
+                      (-> (google/fetch-calendar-list! access-token)
+                          (.then (fn [calendars]
+                                   (dispatch! [[:gcal/calendars-loaded {:calendars calendars
+                                                                        :calendar-token access-token}]])))
+                          (.catch (fn [err]
+                                    (dispatch! [[:gcal/error (or (.-message err)
+                                                                 "Failed to load Google Calendars. Make sure Google Calendar API is enabled in Google Cloud Console.")]])))))
+        :on-error (fn [msg]
+                    (dispatch! [[:gcal/error msg]]))}))
+
+    :effect/gcal-import
+    (let [[{:keys [calendar-token calendar-id calendar-name range-min-date]}] args]
+      (-> (google/fetch-calendar-events! calendar-token calendar-id range-min-date)
+          (.then (fn [events]
+                   (dispatch! [[:gcal/events-loaded {:events events
+                                                     :calendar-name calendar-name
+                                                     :range-min-date range-min-date}]])))
           (.catch (fn [err]
-                    (dispatch! [[:gtasks/error (or (.-message err) "Failed to fetch tasks from Google Tasks.")]])))))
+                    (dispatch! [[:gcal/error (or (.-message err) "Failed to fetch events from Google Calendar.")]])))))
 
     :effect/load-demo-entries
     (let [[{:keys [today]}] args

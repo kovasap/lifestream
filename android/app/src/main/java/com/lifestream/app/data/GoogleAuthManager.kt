@@ -34,6 +34,7 @@ sealed class ResolutionOutcome {
 object GoogleAuthManager {
     private const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
     private const val TASKS_READONLY_SCOPE = "https://www.googleapis.com/auth/tasks.readonly"
+    private const val CALENDAR_READONLY_SCOPE = "https://www.googleapis.com/auth/calendar.readonly"
 
     private fun buildRequest(scope: String = DRIVE_FILE_SCOPE): AuthorizationRequest {
         return AuthorizationRequest.builder()
@@ -55,6 +56,16 @@ object GoogleAuthManager {
         val result: AuthorizationResult = suspendCancellableCoroutine { cont ->
             Identity.getAuthorizationClient(activity)
                 .authorize(buildRequest(TASKS_READONLY_SCOPE))
+                .addOnSuccessListener { res -> cont.resume(res) }
+                .addOnFailureListener { err -> cont.resumeWithException(err) }
+        }
+        return toAuthOutcome(result)
+    }
+
+    suspend fun authorizeCalendar(activity: Activity): AuthOutcome {
+        val result: AuthorizationResult = suspendCancellableCoroutine { cont ->
+            Identity.getAuthorizationClient(activity)
+                .authorize(buildRequest(CALENDAR_READONLY_SCOPE))
                 .addOnSuccessListener { res -> cont.resume(res) }
                 .addOnFailureListener { err -> cont.resumeWithException(err) }
         }

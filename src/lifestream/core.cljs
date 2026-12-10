@@ -21,6 +21,9 @@
        (case x
          :event/target.value (some-> ev .-target .-value)
          :event/target.checked (boolean (some-> ev .-target .-checked))
+         :event/first-file (when-let [files (some-> ev .-target .-files)]
+                             (when (pos? (.-length files))
+                               (aget files 0)))
          :event/key (some-> ev .-key)
          :event/meta-or-ctrl? (boolean (and ev (or (.-metaKey ev) (.-ctrlKey ev))))
          :event/shift? (boolean (and ev (.-shiftKey ev)))

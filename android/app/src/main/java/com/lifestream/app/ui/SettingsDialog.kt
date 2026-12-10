@@ -5,6 +5,7 @@ import android.content.Context
 import android.view.LayoutInflater
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -37,8 +38,11 @@ object SettingsDialog {
 
         val taskTimeText = view.findViewById<TextView>(R.id.text_task_notify_time)
         val changeTimeBtn = view.findViewById<Button>(R.id.btn_change_task_time)
+        val obsCountInput = view.findViewById<EditText>(R.id.edit_widget_obs_count)
         val testAllBtn = view.findViewById<Button>(R.id.btn_test_all_notifs)
         val syncNowBtn = view.findViewById<Button>(R.id.btn_sync_now)
+
+        obsCountInput.setText(current.widgetPastObsCount.toString())
 
         fun updateTimeLabel() {
             val period = if (chosenHour < 12) "AM" else "PM"
@@ -75,14 +79,17 @@ object SettingsDialog {
             .setView(view)
             .setPositiveButton(R.string.save) { _, _ ->
                 val selectedLead = leadMinuteOptions[leadSpinner.selectedItemPosition]
+                val obsCount = obsCountInput.text?.toString()?.trim()?.toIntOrNull()?.coerceIn(1, 50)
+                    ?: current.widgetPastObsCount
                 repo.saveSettings(
                     AppSettings(
                         eventLeadMinutes = selectedLead,
                         taskNotifyHour = chosenHour,
-                        taskNotifyMinute = chosenMinute
+                        taskNotifyMinute = chosenMinute,
+                        widgetPastObsCount = obsCount
                     )
                 )
-                Toast.makeText(context, "Notification settings saved", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Settings saved", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(R.string.cancel, null)
             .create()

@@ -49,7 +49,7 @@
             hidden-checkboxes (find-nodes hidden-tree #(= :input.task-checkbox (first %)))]
         (is (= 1 (count hidden-checkboxes)))))))
 
-(deftest expanded-entry-renders-autofocus-textarea-and-delete-test
+(deftest hovered-entry-keeps-compact-size-with-inline-textarea-and-side-panel-test
   (let [st (assoc (actions/initial-state {:today "2026-12-01"})
                   :storage-mode :demo
                   :auth-status :ready
@@ -58,14 +58,22 @@
                   :window-after 0
                   :entries [(model/make-entry {:id "o1" :type :observation :date "2026-12-01" :order 0 :text "Hello"})])
         tree (ui/root-view st)
-        expanded (find-nodes tree #(= :div.entry-card.is-expanded (first %)))
-        textareas (find-nodes tree #(= :textarea.editor-textarea (first %)))
-        delete-btns (find-nodes tree #(= :button.btn.btn-danger-ghost.btn-sm (first %)))]
-    (is (= 1 (count expanded)))
+        cards (find-nodes tree #(= :div.entry-card.is-compact (first %)))
+        textareas (find-nodes tree #(= :textarea.inline-entry-textarea (first %)))
+        side-panels (find-nodes tree #(= :div.entry-side-panel (first %)))
+        delete-btns (find-nodes (first side-panels) #(= :button.btn.btn-danger-ghost.btn-sm (first %)))
+        dragging-tree (ui/root-view (assoc st :dragging-id "o1"))]
+    (is (= 1 (count cards)))
+    (is (some #(= "is-editing" %) (:class (node-attrs (first cards)))))
+    (is (= "true" (:draggable (node-attrs (first cards)))))
     (is (= 1 (count textareas)))
     (is (= [[:dom/focus-end :dom/node]]
            (:replicant/on-mount (node-attrs (first textareas)))))
-    (is (= 1 (count delete-btns)))))
+    (is (some #(= [:dom/auto-resize :dom/node] %)
+              (get-in (node-attrs (first textareas)) [:on :input])))
+    (is (= 1 (count side-panels)))
+    (is (= 1 (count delete-btns)))
+    (is (= 0 (count (find-nodes dragging-tree #(= :div.entry-side-panel (first %))))))))
 
 (deftest all-compact-entries-draggable-and-day-drop-target-test
   (let [st (assoc (actions/initial-state {:today "2026-12-01"})
@@ -120,6 +128,7 @@
                     :window-after 0)
         ev-st (assoc base
                      :editing-id "e1"
+                     :open-dropdown :entry-repeat
                      :entries [(model/make-entry {:id "e1" :type :event :date "2026-12-01"
                                                   :recurrence "days:mon,thu" :text "Standup"})])
         obs-st (assoc base
@@ -127,8 +136,111 @@
                       :entries [(model/make-entry {:id "o1" :type :observation :date "2026-12-01"
                                                    :text "Just a note"})])
         ev-tree (ui/root-view ev-st)
-        selected-opts (find-nodes ev-tree #(and (= :option (first %))
-                                                (true? (:selected (node-attrs %)))))]
+        selected-items (find-nodes ev-tree #(and (= :button.hover-menu-item (first %))
+                                                 (= "true" (:aria-checked (node-attrs %)))))]
     (is (= 1 (count (find-nodes ev-tree #(= :div.weekday-picker (first %))))))
-    (is (= ["custom-days"] (mapv #(:value (node-attrs %)) selected-opts)))
-    (is (= 0 (count (find-nodes (ui/root-view obs-st) #(= :select.meta-input.recurrence-select (first %))))))))
+    (is (= ["custom-days"] (mapv #(:replicant/key (node-attrs %)) selected-items)))
+    (is (= 0 (count (find-nodes (ui/root-view obs-st) #(= :div.hover-dropdown.recurrence-dropdown (first %))))))))
+
+(deftest gtasks-preview-repeat-select-renders-full-labels-test
+  (let [st (assoc (actions/initial-state {:today "2026-12-01"})
+                  :storage-mode :demo
+                  :auth-status :ready
+                  :window-before 0
+                  :window-after 0
+                  :tasks-import {:status :preview
+                                 :list-name "Reminders"
+                                 :completed-scanned 0
+                                 :preview-items [{:id "gtask-1"
+                                                  :entry (model/make-entry {:id "gtask-1" :type :task :date "2026-12-01" :text "Water plants"})
+                                                  :selected? true
+                                                  :already-imported? false
+                                                  :auto-detected? false
+                                                  :recurrence "weekly"
+                                                  :recurrence-modified? false}]})
+        tree (ui/root-view st)
+        selects (find-nodes tree #(= :select.meta-input.gtasks-repeat-select (first %)))
+        options (find-nodes (first selects) #(= :option (first %)))]
+    (is (= 1 (count selects)))
+    (is (= ["" "daily" "weekdays" "weekly" "custom-days" "monthly" "yearly" "custom"]
+           (mapv #(:value (node-attrs %)) options)))
+    (is (= ["Does not repeat" "Daily" "Weekdays" "Weekly" "Specific days…" "Monthly" "Yearly" "Custom…"]
+           (mapv last options)))))
+
+(deftest gtasks-takeout-link-and-list-picker-test
+  (let [base (assoc (actions/initial-state {:today "2026-12-01"})
+                    :storage-mode :google
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0)
+        ready-tree (ui/root-view (assoc base :tasks-import {:status :ready
+                                                            :lists [{:id "l1" :title "Reminders"}]
+                                                            :selected-list-id "l1"}))
+        takeout-links (find-nodes ready-tree #(= "https://takeout.google.com/settings/takeout/custom/tasks"
+                                                 (:href (node-attrs %))))
+        picker-tree (ui/root-view (assoc base :tasks-import {:status :takeout-lists
+                                                             :takeout-file-name "Tasks.json"
+                                                             :takeout-lists [{:id "l1" :title "Reminders" :items [{:id "a" :status "needsAction"}]}
+                                                                             {:id "l2" :title "Shopping" :items [{:id "b" :status "needsAction"}]}]
+                                                             :takeout-selected-ids #{"l1"}}))
+        list-rows (find-nodes picker-tree #(= :label.gtasks-takeout-list-row (first %)))]
+    (is (>= (count takeout-links) 1))
+    (is (= 2 (count list-rows)))))
+
+(deftest gcal-import-modal-and-header-overflow-menu-test
+  (let [st (assoc (actions/initial-state {:today "2026-12-01"})
+                  :storage-mode :google
+                  :auth-status :ready
+                  :open-dropdown :header-more
+                  :window-before 0
+                  :window-after 0
+                  :calendar-import {:status :preview
+                                    :calendar-name "Work"
+                                    :preview-items [{:id "gcal-1"
+                                                     :entry (model/make-entry {:id "gcal-1" :type :event :date "2026-12-03" :time "10:00" :recurrence "weekly" :text "Standup"})
+                                                     :selected? true
+                                                     :already-imported? false
+                                                     :auto-detected? true
+                                                     :recurrence "weekly"
+                                                     :recurrence-modified? false}]})
+        tree (ui/root-view st)
+        header-left (first (find-nodes tree #(= :div.header-left (first %))))
+        sync-pills-in-left (find-nodes header-left #(= :span.sync-pill.is-synced (first %)))
+        more-menu (first (find-nodes tree #(= :div.hover-dropdown-menu.header-more-menu (first %))))
+        cal-items (find-nodes more-menu #(= "Import from Google Calendar" (:aria-label (node-attrs %))))
+        tasks-items (find-nodes more-menu #(= "Import from Google Tasks" (:aria-label (node-attrs %))))
+        dialogs (find-nodes tree #(and (= :div.modal-dialog.gtasks-dialog (first %))
+                                       (= "Import from Google Calendar" (:aria-label (node-attrs %)))))]
+    (is (= 1 (count sync-pills-in-left)))
+    (is (= 1 (count cal-items)))
+    (is (= 1 (count tasks-items)))
+    (is (= 1 (count dialogs)))))
+
+(deftest overdue-section-renders-before-today-and-keeps-past-day-entry-test
+  (let [st (assoc (actions/initial-state {:today "2026-12-08"})
+                  :storage-mode :demo
+                  :auth-status :ready
+                  :window-before 2
+                  :window-after 1
+                  :entries [(model/make-entry {:id "t-old" :type :task :date "2026-12-06" :text "Return headphones" :completed false})
+                            (model/make-entry {:id "t-done" :type :task :date "2026-12-07" :text "Done yesterday" :completed true})
+                            (model/make-entry {:id "t-today" :type :task :date "2026-12-08" :text "Today task" :completed false})])
+        tree (ui/root-view st)
+        feed (first (find-nodes tree #(= :div.schedule-feed (first %))))
+        ;; Flatten direct children of .schedule-feed (for loops return seqs)
+        feed-children (mapcat #(if (and (sequential? %) (not (vector? %))) % [%]) (subvec feed 1))
+        feed-tags (keep #(when (vector? %) [(:replicant/key (node-attrs %)) (first %)]) feed-children)
+        overdue-idx (.indexOf (vec (map first feed-tags)) "overdue-section")
+        today-idx (.indexOf (vec (map first feed-tags)) "2026-12-08")
+        overdue-cards (find-nodes tree #(and (= :div.entry-card.is-compact (first %))
+                                             (some #{"is-overdue"} (:class (node-attrs %)))))
+        all-checkboxes (find-nodes tree #(= :input.task-checkbox (first %)))
+        no-overdue-tree (ui/root-view (assoc st :entries [(model/make-entry {:id "t-today" :type :task :date "2026-12-08" :text "Today task"})]))]
+    ;; Overdue section sits immediately before Today
+    (is (pos? overdue-idx))
+    (is (= (inc overdue-idx) today-idx))
+    ;; 1 overdue card in the overdue section, AND t-old also stays on 2026-12-06 (3 tasks + 1 overdue copy = 4 checkboxes)
+    (is (= 1 (count overdue-cards)))
+    (is (= 4 (count all-checkboxes)))
+    ;; No overdue section when there are no uncompleted past tasks
+    (is (= 0 (count (find-nodes no-overdue-tree #(= :div.overdue-block (first %))))))))

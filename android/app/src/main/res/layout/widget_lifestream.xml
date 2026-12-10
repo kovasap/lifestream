@@ -24,6 +24,21 @@
             android:textSize="16sp"
             android:textStyle="bold" />
 
+        <TextView
+            android:id="@+id/widget_btn_toggle_obs"
+            android:layout_width="wrap_content"
+            android:layout_height="30dp"
+            android:layout_marginEnd="4dp"
+            android:background="@drawable/widget_toggle_off"
+            android:contentDescription="Toggle recent observations"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="Obs"
+            android:textColor="@color/text_secondary"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
         <ImageButton
             android:id="@+id/widget_btn_refresh"
             android:layout_width="36dp"

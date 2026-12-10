@@ -73,6 +73,19 @@
    [:path {:d "M8 2.5v7.25M5.25 7.25L8 10l2.75-2.75M3 12.75h10"
            :stroke "currentColor" :stroke-width "1.45" :stroke-linecap "round" :stroke-linejoin "round"}]])
 
+(defn- icon-calendar []
+  [:svg.icon {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:rect {:x "2.25" :y "3.25" :width "11.5" :height "10.5" :rx "1.75"
+           :stroke "currentColor" :stroke-width "1.4"}]
+   [:path {:d "M5.25 1.75v2.5M10.75 1.75v2.5M2.25 6.5h11.5"
+           :stroke "currentColor" :stroke-width "1.4" :stroke-linecap "round"}]])
+
+(defn- icon-more []
+  [:svg.icon {:viewBox "0 0 16 16" :fill "currentColor" :aria-hidden "true"}
+   [:circle {:cx "3.5" :cy "8" :r "1.35"}]
+   [:circle {:cx "8" :cy "8" :r "1.35"}]
+   [:circle {:cx "12.5" :cy "8" :r "1.35"}]])
+
 ;; --- Auth / Onboarding Screen ---
 
 (defn auth-view [state]
@@ -150,61 +163,89 @@
 
 ;; --- Top Header Toolbar & Tag Filter ---
 
-(defn- sync-status-view [state]
-  (let [{:keys [storage-mode sync-status sync-error spreadsheet-id token-expired?]} state]
+(defn- sync-status-pill [state]
+  (let [{:keys [storage-mode sync-status sync-error token-expired?]} state]
     (if (= storage-mode :demo)
-      [:div.sync-group
-       [:span.sync-pill.is-demo "Local Demo"]
-       [:button.btn.btn-ghost.btn-sm
-        {:type "button"
-         :on {:click [[:event/stop-propagation] [:auth/sign-out]]}}
-        "Connect Google Sheet"]]
-      [:div.sync-group
-       (case sync-status
-         :saving
-         [:span.sync-pill.is-saving [:span.status-dot] "Saving…"]
+      [:span.sync-pill.is-demo "Local Demo"]
+      (case sync-status
+        :saving
+        [:span.sync-pill.is-saving [:span.status-dot] "Saving…"]
 
-         :error
-         [:span.sync-pill.is-error
-          {:title (or sync-error "Sync failed")}
-          [:span.status-dot]
-          (if token-expired? "Session expired" "Sync error")
-          [:button.inline-link-btn
-           {:type "button"
-            :on {:click [[:event/stop-propagation]
-                         (if token-expired?
-                           [:auth/reauthorize-google]
-                           [:sheet/refresh])]}}
-           (if token-expired? "Re-sign in" "Retry")]]
+        :error
+        [:span.sync-pill.is-error
+         {:title (or sync-error "Sync failed")}
+         [:span.status-dot]
+         (if token-expired? "Session expired" "Sync error")
+         [:button.inline-link-btn
+          {:type "button"
+           :on {:click [[:event/stop-propagation]
+                        (if token-expired?
+                          [:auth/reauthorize-google]
+                          [:sheet/refresh])]}}
+          (if token-expired? "Re-sign in" "Retry")]]
 
-         [:span.sync-pill.is-synced [:span.status-dot] "Synced"])
+        [:span.sync-pill.is-synced [:span.status-dot] "Synced"]))))
 
-       [:button.icon-btn
-        {:type "button"
-         :title "Import from Google Tasks"
-         :aria-label "Import from Google Tasks"
-         :on {:click [[:event/stop-propagation] [:gtasks/open]]}}
-        (icon-import)]
-
-       (when spreadsheet-id
-         [:a.icon-btn
-          {:href (str "https://docs.google.com/spreadsheets/d/" spreadsheet-id "/edit")
-           :target "_blank"
-           :rel "noopener noreferrer"
-           :title "Open Lifestream Google Sheet"}
-          (icon-external)])
-
-       [:button.icon-btn
-        {:type "button"
-         :title "Refresh from Google Sheet"
-         :on {:click [[:event/stop-propagation] [:sheet/refresh]]}}
-        (icon-refresh)]
-
-       [:button.btn.btn-ghost.btn-sm
-        {:type "button"
-         :title (or (:user-email state) "Sign out")
-         :on {:click [[:event/stop-propagation] [:auth/sign-out]]}}
-        "Sign out"]])))
+(defn- header-more-menu [state]
+  (let [{:keys [storage-mode spreadsheet-id open-dropdown android-mode?]} state
+        open? (= open-dropdown :header-more)]
+    [:div.hover-dropdown.header-more-dropdown
+     {:on (cond-> {:click [[:event/stop-propagation]]}
+            (not android-mode?) (assoc :mouseenter [[:ui/open-dropdown :header-more]]
+                                       :mouseleave [[:ui/close-dropdown :header-more]]))}
+     [:button.icon-btn.header-more-btn
+      {:type "button"
+       :title "More actions"
+       :aria-label "More actions"
+       :aria-expanded (if open? "true" "false")
+       :class (when open? "is-active")
+       :on {:click [[:event/stop-propagation] [:ui/toggle-dropdown :header-more]]}}
+      (icon-more)]
+     (when open?
+       [:div.dropdown-panel-bridge
+        [:div.hover-dropdown-menu.header-more-menu {:role "menu"}
+         (if (= storage-mode :demo)
+           [:button.hover-menu-item
+            {:type "button"
+             :role "menuitem"
+             :on {:click [[:event/stop-propagation] [:ui/close-dropdown :header-more] [:auth/sign-out]]}}
+            [:span "Connect Google Sheet"]]
+           [:div.header-more-items
+            [:button.hover-menu-item
+             {:type "button"
+              :role "menuitem"
+              :aria-label "Import from Google Tasks"
+              :on {:click [[:event/stop-propagation] [:ui/close-dropdown :header-more] [:gtasks/open]]}}
+             (icon-import)
+             [:span "Import Google Tasks"]]
+            [:button.hover-menu-item
+             {:type "button"
+              :role "menuitem"
+              :aria-label "Import from Google Calendar"
+              :on {:click [[:event/stop-propagation] [:ui/close-dropdown :header-more] [:gcal/open]]}}
+             (icon-calendar)
+             [:span "Import Google Calendar"]]
+            (when spreadsheet-id
+              [:a.hover-menu-item.header-more-link
+               {:href (str "https://docs.google.com/spreadsheets/d/" spreadsheet-id "/edit")
+                :target "_blank"
+                :rel "noopener noreferrer"
+                :role "menuitem"}
+               (icon-external)
+               [:span "Open Google Sheet"]])
+            [:button.hover-menu-item
+             {:type "button"
+              :role "menuitem"
+              :on {:click [[:event/stop-propagation] [:ui/close-dropdown :header-more] [:sheet/refresh]]}}
+             (icon-refresh)
+             [:span "Refresh from Sheet"]]
+            [:div.header-more-divider]
+            [:button.hover-menu-item.is-danger
+             {:type "button"
+              :role "menuitem"
+              :title (or (:user-email state) "Sign out")
+              :on {:click [[:event/stop-propagation] [:ui/close-dropdown :header-more] [:auth/sign-out]]}}
+             [:span "Sign out"]]])]])]))
 
 (defn- tag-color-class [tag tag-colors]
   (str "tag-color-" (name (model/tag-color tag tag-colors))))
@@ -213,58 +254,62 @@
   (let [{:keys [active-tags tag-filter-open? tag-colors color-picker-tag]} state
         active-count (count active-tags)]
     [:div.tag-filter-wrap
-     {:on {:click [[:event/stop-propagation]]}}
+     {:on {:click [[:event/stop-propagation]]
+           :mouseenter [[:ui/open-tag-filter-menu]]
+           :mouseleave [[:ui/close-tag-filter-menu]]}}
      [:button.btn.btn-secondary.btn-sm.tag-filter-btn
       {:type "button"
        :class (when (pos? active-count) "is-filtered")
        :aria-expanded (if tag-filter-open? "true" "false")
        :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter-menu]]}}
       (icon-tag)
-      [:span (if (pos? active-count) (str "Tags (" active-count ")") "Tags")]]
+      [:span (if (pos? active-count) (str "Tags (" active-count ")") "Tags")]
+      [:span.dropdown-caret "▾"]]
 
      (when tag-filter-open?
-       [:div.tag-filter-menu {:role "menu"}
-        [:div.tag-menu-header
-         [:span.tag-menu-title "Filter by tag"]
-         (when (pos? active-count)
-           [:button.inline-link-btn.tag-clear-btn
-            {:type "button"
-             :on {:click [[:event/stop-propagation] [:ui/clear-tag-filter]]}}
-            "Clear"])]
-        (if (empty? mru-tags)
-          [:div.tag-menu-empty "No tags yet — add tags inside any entry."]
-          [:div.tag-menu-list
-           (for [tag mru-tags]
-             (let [selected? (contains? active-tags tag)
-                   curr-color (model/tag-color tag tag-colors)
-                   picker-open? (= color-picker-tag tag)]
-               [:div.tag-menu-row {:replicant/key tag}
-                [:div.tag-menu-row-main
-                 [:button.tag-menu-item
-                  {:type "button"
-                   :class (when selected? "is-selected")
-                   :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter tag]]}}
-                  [:span.tag-check (if selected? "✓" "")]
-                  [:span.tag-dot {:class (tag-color-class tag tag-colors)}]
-                  [:span.tag-menu-name tag]]
-                 [:button.tag-color-trigger
-                  {:type "button"
-                   :title "Choose tag color"
-                   :aria-label (str "Change color for " tag)
-                   :class [(tag-color-class tag tag-colors)
-                           (when picker-open? "is-open")]
-                   :on {:click [[:event/stop-propagation] [:tag/toggle-color-picker tag]]}}]]
-                (when picker-open?
-                  [:div.tag-color-palette
-                   (for [c model/tag-color-palette]
-                     [:button.palette-swatch
-                      {:replicant/key c
-                       :type "button"
-                       :title (get model/tag-color-labels c (name c))
-                       :aria-label (str "Set " tag " color to " (get model/tag-color-labels c (name c)))
-                       :class [(str "tag-color-" (name c))
-                               (when (= curr-color c) "is-current")]
-                       :on {:click [[:event/stop-propagation] [:tag/set-color tag c]]}}])])]))])])]))
+       [:div.dropdown-panel-bridge
+        [:div.tag-filter-menu {:role "menu"}
+         [:div.tag-menu-header
+          [:span.tag-menu-title "Filter by tag"]
+          (when (pos? active-count)
+            [:button.inline-link-btn.tag-clear-btn
+             {:type "button"
+              :on {:click [[:event/stop-propagation] [:ui/clear-tag-filter]]}}
+             "Clear"])]
+         (if (empty? mru-tags)
+           [:div.tag-menu-empty "No tags yet — add tags inside any entry."]
+           [:div.tag-menu-list
+            (for [tag mru-tags]
+              (let [selected? (contains? active-tags tag)
+                    curr-color (model/tag-color tag tag-colors)
+                    picker-open? (= color-picker-tag tag)]
+                [:div.tag-menu-row {:replicant/key tag}
+                 [:div.tag-menu-row-main
+                  [:button.tag-menu-item
+                   {:type "button"
+                    :class (when selected? "is-selected")
+                    :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter tag]]}}
+                   [:span.tag-check (if selected? "✓" "")]
+                   [:span.tag-dot {:class (tag-color-class tag tag-colors)}]
+                   [:span.tag-menu-name tag]]
+                  [:button.tag-color-trigger
+                   {:type "button"
+                    :title "Choose tag color"
+                    :aria-label (str "Change color for " tag)
+                    :class [(tag-color-class tag tag-colors)
+                            (when picker-open? "is-open")]
+                    :on {:click [[:event/stop-propagation] [:tag/toggle-color-picker tag]]}}]]
+                 (when picker-open?
+                   [:div.tag-color-palette
+                    (for [c model/tag-color-palette]
+                      [:button.palette-swatch
+                       {:replicant/key c
+                        :type "button"
+                        :title (get model/tag-color-labels c (name c))
+                        :aria-label (str "Set " tag " color to " (get model/tag-color-labels c (name c)))
+                        :class [(str "tag-color-" (name c))
+                                (when (= curr-color c) "is-current")]
+                        :on {:click [[:event/stop-propagation] [:tag/set-color tag c]]}}])])]))])]])]))
 
 (defn header-bar [state mru-tags]
   (let [hide-completed? (:hide-completed? state)
@@ -282,7 +327,8 @@
        [:button.btn.btn-today
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/scroll-to-today]]}}
-        "Today"]]
+        "Today"]
+       (sync-status-pill state)]
 
       [:div.header-right
        (tag-filter-dropdown state mru-tags)
@@ -295,11 +341,11 @@
          :on {:click [[:event/stop-propagation] [:ui/toggle-hide-completed]]}}
         [:span.toggle-track
          [:span.toggle-thumb]]
-        [:span.toggle-label "Hide completed"]
+        [:span.toggle-label "Hide done"]
         (when (pos? done-count)
           [:span.toggle-count (str done-count)])]
 
-       [:button.btn.btn-primary
+       [:button.btn.btn-primary.header-new-btn
         {:type "button"
          :on {:click [[:event/stop-propagation] [:composer/open-top :observation]]}}
         (icon-plus)
@@ -313,7 +359,7 @@
            :on {:click [[:event/stop-propagation] [:android/open-settings]]}}
           (icon-settings)])
 
-       (sync-status-view state)]]
+       (header-more-menu state)]]
 
      (when (seq active-tags)
        [:div.active-filter-bar
@@ -364,10 +410,140 @@
               :on {:click [[:event/stop-propagation] (on-toggle-day key)]}}
              letter]))]])))
 
+(defn- custom-recurrence-editor
+  [{:keys [recurrence anchor-date on-update pin-on-focus?]}]
+  (when-let [{:keys [interval unit days month-mode day nth weekday]} (dates/parse-custom-recurrence recurrence)]
+    (let [anchor-day (or (:day (dates/parse-date anchor-date)) 1)
+          focus-events (when pin-on-focus?
+                         {:focus [[:entry/pin-editor]]
+                          :blur [[:entry/unpin-editor]]})]
+      [:div.custom-rec-editor
+       {:on {:click [[:event/stop-propagation]]}}
+       [:div.custom-rec-row
+        [:span.custom-rec-label "Every"]
+        [:input.meta-input.custom-rec-num
+         {:type "number"
+          :min 1
+          :max 99
+          :aria-label "Repeat interval"
+          :value (str interval)
+          :on (merge focus-events
+                     {:change [[:event/stop-propagation] (on-update :interval :event/target.value)]})}]
+        [:select.meta-input.custom-rec-unit
+         {:aria-label "Repeat unit"
+          :value (name unit)
+          :on (merge focus-events
+                     {:change [[:event/stop-propagation] (on-update :unit :event/target.value)]})}
+         (for [[u-val u-label] [["days" "days"] ["weeks" "weeks"] ["months" "months"] ["years" "years"]]]
+           [:option {:replicant/key u-val
+                     :value u-val
+                     :selected (= u-val (name unit))}
+            u-label])]]
+
+       (when (= unit :weeks)
+         [:div.weekday-picker {:role "group" :aria-label "Repeat on days of week"}
+          [:span.weekday-picker-label "On:"]
+          [:div.weekday-pills
+           (for [{:keys [key letter long]} dates/weekday-display]
+             (let [active? (contains? days key)]
+               [:button.weekday-pill
+                {:replicant/key key
+                 :type "button"
+                 :title long
+                 :aria-label long
+                 :aria-pressed (if active? "true" "false")
+                 :class (when active? "is-selected")
+                 :on {:click [[:event/stop-propagation] (on-update :toggle-day key)]}}
+                letter]))]])
+
+       (when (= unit :months)
+         [:div.custom-rec-month-row
+          [:select.meta-input.custom-rec-mode
+           {:aria-label "Monthly repeat mode"
+            :value (name (or month-mode :day-of-month))
+            :on (merge focus-events
+                       {:change [[:event/stop-propagation] (on-update :month-mode :event/target.value)]})}
+           [:option {:replicant/key "day-of-month"
+                     :value "day-of-month"
+                     :selected (not= month-mode :nth-weekday)}
+            "On day"]
+           [:option {:replicant/key "nth-weekday"
+                     :value "nth-weekday"
+                     :selected (= month-mode :nth-weekday)}
+            "On the"]]
+
+          (if (= month-mode :nth-weekday)
+            [:div.custom-rec-nth-group
+             [:select.meta-input.custom-rec-nth
+              {:aria-label "Which week of month"
+               :value (str (or nth 1))
+               :on (merge focus-events
+                          {:change [[:event/stop-propagation] (on-update :nth :event/target.value)]})}
+              (for [[n-val n-label] dates/nth-weekday-options]
+                [:option {:replicant/key (str n-val)
+                          :value (str n-val)
+                          :selected (= n-val (or nth 1))}
+                 n-label])]
+             [:select.meta-input.custom-rec-wd
+              {:aria-label "Weekday of month"
+               :value (or weekday "mon")
+               :on (merge focus-events
+                          {:change [[:event/stop-propagation] (on-update :weekday :event/target.value)]})}
+              (for [{:keys [key short]} dates/weekday-display]
+                [:option {:replicant/key key
+                          :value key
+                          :selected (= key (or weekday "mon"))}
+                 short])]]
+            [:input.meta-input.custom-rec-num
+             {:type "number"
+              :min 1
+              :max 31
+              :aria-label "Day of month"
+              :value (str (or day anchor-day))
+              :on (merge focus-events
+                         {:change [[:event/stop-propagation] (on-update :day :event/target.value)]})}])])])))
+
+(defn- repeat-hover-dropdown
+  [{:keys [recurrence dropdown-id open-dropdown on-select]}]
+  (let [selected-rec (dates/recurrence-select-value recurrence)
+        open? (= open-dropdown dropdown-id)
+        button-label (if (str/blank? recurrence)
+                       "Does not repeat"
+                       (dates/format-recurrence-label recurrence))]
+    [:div.hover-dropdown.recurrence-dropdown
+     {:on {:click [[:event/stop-propagation]]
+           :mouseenter [[:ui/open-dropdown dropdown-id]]
+           :mouseleave [[:ui/close-dropdown dropdown-id]]}}
+     [:button.meta-input.dropdown-trigger.recurrence-select
+      {:type "button"
+       :aria-label "Repeat"
+       :aria-expanded (if open? "true" "false")
+       :class (when-not (str/blank? recurrence) "is-active")
+       :on {:click [[:event/stop-propagation] [:ui/toggle-dropdown dropdown-id]]}}
+      (icon-repeat)
+      [:span.dropdown-trigger-label button-label]
+      [:span.dropdown-caret "▾"]]
+     (when open?
+       [:div.dropdown-panel-bridge
+        [:div.hover-dropdown-menu {:role "menu"}
+         (for [opt dates/recurrence-options]
+           (let [selected? (= opt selected-rec)]
+             [:button.hover-menu-item
+              {:replicant/key opt
+               :type "button"
+               :role "menuitemradio"
+               :aria-checked (if selected? "true" "false")
+               :class (when selected? "is-selected")
+               :on {:click [[:event/stop-propagation] (on-select opt)]}}
+              [:span.tag-check (if selected? "✓" "")]
+              [:span (get dates/recurrence-labels opt)]]))]])]))
+
 (defn- tags-editor
-  [{:keys [current-tags all-mru-tags tag-colors input-val on-add on-remove on-input on-keydown]}]
+  [{:keys [current-tags all-mru-tags tag-colors input-val dropdown-id open-dropdown
+           on-add on-remove on-input on-keydown on-focus on-blur]}]
   (let [current-set (set current-tags)
-        available-tags (vec (remove current-set all-mru-tags))]
+        available-tags (vec (remove current-set all-mru-tags))
+        open? (= open-dropdown dropdown-id)]
     [:div.tags-editor
      (when (seq current-tags)
        [:div.tags-editor-chips
@@ -390,234 +566,277 @@
             "×"]])])
      [:div.tags-editor-controls
       (when (seq available-tags)
-        [:select.meta-input.tag-select
-         {:aria-label "Add existing tag"
-          :value ""
-          :on {:change [[:event/stop-propagation] (on-add :event/target.value)]}}
-         [:option {:value ""} "+ Existing tag…"]
-         (for [t available-tags]
-           [:option {:replicant/key t :value t} t])])
+        [:div.hover-dropdown.tag-select-dropdown
+         {:on {:click [[:event/stop-propagation]]
+               :mouseenter [[:ui/open-dropdown dropdown-id]]
+               :mouseleave [[:ui/close-dropdown dropdown-id]]}}
+         [:button.meta-input.dropdown-trigger.tag-select
+          {:type "button"
+           :aria-label "Add existing tag"
+           :aria-expanded (if open? "true" "false")
+           :on {:click [[:event/stop-propagation] [:ui/toggle-dropdown dropdown-id]]}}
+          (icon-tag)
+          [:span.dropdown-trigger-label "Add tag"]
+          [:span.dropdown-caret "▾"]]
+         (when open?
+           [:div.dropdown-panel-bridge
+            [:div.hover-dropdown-menu.align-left {:role "menu"}
+             (for [t available-tags]
+               [:button.hover-menu-item
+                {:replicant/key t
+                 :type "button"
+                 :role "menuitem"
+                 :on {:click [[:event/stop-propagation] (on-add t)]}}
+                [:span.tag-dot {:class (tag-color-class t tag-colors)}]
+                [:span t]])]])])
       [:div.tag-custom-input-group
        [:input.meta-input.tag-text-input
         {:type "text"
          :placeholder "New tag…"
          :aria-label "New custom tag"
          :value (or input-val "")
-         :on {:click [[:event/stop-propagation]]
-              :input [[:event/stop-propagation] (on-input :event/target.value)]
-              :keydown [[:event/stop-propagation] (on-keydown :event/key)]}}]
+         :on (cond-> {:click [[:event/stop-propagation]]
+                      :input [[:event/stop-propagation] (on-input :event/target.value)]
+                      :keydown [[:event/stop-propagation] (on-keydown :event/key)]}
+               on-focus (assoc :focus [on-focus])
+               on-blur (assoc :blur [on-blur]))}]
        [:button.btn.btn-ghost.btn-xs-inline
         {:type "button"
          :disabled (str/blank? input-val)
          :on {:click [[:event/stop-propagation] (on-add input-val)]}}
         "Add"]]]]))
 
-;; --- Entry Card (Compact & One-Click Expanded Edit Mode) ---
+;; --- Floating Side Inspector Panel (Appears to the Right of Hovered Entry) ---
 
-(defn- expanded-entry-card [entry {:keys [obs-index obs-count mru-tags tag-colors entry-tag-input]}]
-  (let [{:keys [id type date time text completed tags recurrence display-date display-completed?]} entry
+(defn- entry-side-panel
+  [entry {:keys [obs-index obs-count mru-tags tag-colors entry-tag-input open-dropdown]}]
+  (let [{:keys [id type date time tags recurrence display-date]} entry
         rec-supported? (model/recurrence-supported? type)
-        rec-task? (model/recurring-task? entry)
         can-up? (and (= type :observation) (number? obs-index) (> obs-index 0))
         can-down? (and (= type :observation) (number? obs-index) (< obs-index (dec (or obs-count 0))))]
-    [:div.entry-card.is-expanded
-     {:replicant/key (str "expanded-" (or (:occurrence-key entry) id))
-      :class (str "entry-" (name type))
-      :on {:click [[:event/stop-propagation]]}}
-     [:div.editor-top-row
-      (type-pills type (fn [t] [:entry/update-field id :type t]))
-      [:div.editor-meta-inputs
+    [:div.entry-side-panel-bridge
+     {:on {:click [[:event/stop-propagation]]}}
+     [:div.entry-side-panel
+      {:class (str "entry-" (name type))
+       :role "region"
+       :aria-label "Entry options"
+       :on {:click [[:event/stop-propagation]]}}
+      [:div.side-panel-section
+       (type-pills type (fn [t] [:entry/update-field id :type t]))]
+
+      [:div.side-panel-row
        [:input.meta-input.date-input
         {:type "date"
          :aria-label "Date"
          :value date
-         :on {:change [[:entry/update-field id :date :event/target.value]]}}]
+         :on {:focus [[:entry/pin-editor]]
+              :blur [[:entry/unpin-editor]]
+              :change [[:entry/update-field id :date :event/target.value]]}}]
        (when (= type :event)
          [:input.meta-input.time-input
           {:type "time"
            :aria-label "Time"
            :value (or time "")
-           :on {:change [[:entry/update-field id :time :event/target.value]]}}])
-       (when rec-supported?
-         (let [selected-rec (dates/recurrence-select-value recurrence)]
-           [:select.meta-input.recurrence-select
-            {:aria-label "Repeat"
-             :value selected-rec
-             :on {:change [[:entry/set-recurrence-mode id :event/target.value (or display-date date)]]}}
-            (for [opt dates/recurrence-options]
-              [:option {:replicant/key opt
-                        :value opt
-                        :selected (= opt selected-rec)}
-               (get dates/recurrence-labels opt)])]))]]
+           :on {:focus [[:entry/pin-editor]]
+                :blur [[:entry/unpin-editor]]
+                :change [[:entry/update-field id :time :event/target.value]]}}])]
 
-     (when rec-supported?
-       (weekday-picker recurrence (fn [day-key] [:entry/toggle-recurrence-day id day-key (or display-date date)])))
+      (when rec-supported?
+        [:div.side-panel-section
+         (repeat-hover-dropdown
+          {:recurrence recurrence
+           :dropdown-id :entry-repeat
+           :open-dropdown open-dropdown
+           :on-select (fn [opt] [:entry/set-recurrence-mode id opt (or display-date date)])})
+         (weekday-picker recurrence (fn [day-key] [:entry/toggle-recurrence-day id day-key (or display-date date)]))
+         (custom-recurrence-editor
+          {:recurrence recurrence
+           :anchor-date (or display-date date)
+           :pin-on-focus? true
+           :on-update (fn [field val] [:entry/update-custom-recurrence id field val (or display-date date)])})])
 
-     [:div.editor-body-row
-      (when (= type :task)
-        [:label.task-checkbox-wrap.is-expanded
-         {:on {:click [[:event/stop-propagation]]}}
-         [:input.task-checkbox
-          {:type "checkbox"
-           :checked (boolean (if rec-task? display-completed? completed))
-           :aria-label "Mark task completed"
-           :on {:click [[:event/stop-propagation]]
-                :change [[:event/stop-propagation]
-                         [:entry/toggle-task id (or display-date date)]]}}]
-         [:span.checkbox-box]])
-      [:textarea.editor-textarea
-       {:replicant/key (str "editor-ta-" id)
-        :rows 2
-        :placeholder (case type
-                       :event "What's happening?"
-                       :task "What needs to be done?"
-                       "Write an observation…")
-        :value (or text "")
-        :replicant/on-mount [[:dom/focus-end :dom/node]]
-        :on {:input [[:entry/update-field id :text :event/target.value]
-                     [:dom/auto-resize :dom/node]]
-             :keydown [[:entry/editor-keydown :event/key :event/meta-or-ctrl?]]}}]]
+      [:div.side-panel-section
+       (tags-editor
+        {:current-tags tags
+         :all-mru-tags mru-tags
+         :tag-colors tag-colors
+         :input-val entry-tag-input
+         :dropdown-id :entry-tags
+         :open-dropdown open-dropdown
+         :on-focus [:entry/pin-editor]
+         :on-blur [:entry/unpin-editor]
+         :on-add (fn [tag] [:entry/add-tag id tag])
+         :on-remove (fn [tag] [:entry/remove-tag id tag])
+         :on-input (fn [val] [:entry/set-tag-input val])
+         :on-keydown (fn [k] [:entry/tag-keydown id k])})]
 
-     (tags-editor
-      {:current-tags tags
-       :all-mru-tags mru-tags
-       :tag-colors tag-colors
-       :input-val entry-tag-input
-       :on-add (fn [tag] [:entry/add-tag id tag])
-       :on-remove (fn [tag] [:entry/remove-tag id tag])
-       :on-input (fn [val] [:entry/set-tag-input val])
-       :on-keydown (fn [k] [:entry/tag-keydown id k])})
-
-     [:div.editor-footer
-      [:div.editor-footer-left
-       [:button.btn.btn-danger-ghost.btn-sm
-        {:type "button"
-         :on {:click [[:event/stop-propagation] [:entry/delete id]]}}
-        (icon-trash)
-        [:span "Delete"]]
-       (when (and (= type :observation) (> (or obs-count 0) 1))
-         [:div.reorder-group
-          [:button.icon-btn.btn-xs
-           {:type "button"
-            :disabled (not can-up?)
-            :title "Move observation up"
-            :on {:click [[:event/stop-propagation] [:entry/move-observation id :up]]}}
-           (icon-arrow-up)]
-          [:button.icon-btn.btn-xs
-           {:type "button"
-            :disabled (not can-down?)
-            :title "Move observation down"
-            :on {:click [[:event/stop-propagation] [:entry/move-observation id :down]]}}
-           (icon-arrow-down)]])]
-
-      [:div.editor-footer-right
-       [:span.editor-hint "Esc to close"]
-       [:button.btn.btn-primary.btn-sm
+      [:div.side-panel-footer
+       [:div.editor-footer-left
+        [:button.btn.btn-danger-ghost.btn-sm
+         {:type "button"
+          :on {:click [[:event/stop-propagation] [:entry/delete id]]}}
+         (icon-trash)
+         [:span "Delete"]]
+        (when (and (= type :observation) (> (or obs-count 0) 1))
+          [:div.reorder-group
+           [:button.icon-btn.btn-xs
+            {:type "button"
+             :disabled (not can-up?)
+             :title "Move observation up"
+             :on {:click [[:event/stop-propagation] [:entry/move-observation id :up]]}}
+            (icon-arrow-up)]
+           [:button.icon-btn.btn-xs
+            {:type "button"
+             :disabled (not can-down?)
+             :title "Move observation down"
+             :on {:click [[:event/stop-propagation] [:entry/move-observation id :down]]}}
+            (icon-arrow-down)]])]
+       [:button.btn.btn-ghost.btn-sm
         {:type "button"
          :on {:click [[:event/stop-propagation] [:entry/close-editor]]}}
         "Done"]]]]))
 
-(defn- compact-entry-card
-  [entry {:keys [obs-index obs-count dragging-id drag-over-id animating-completed animating-moved active-tags tag-colors]}]
-  (let [{:keys [id type time text tags recurrence display-date display-completed? occurrence-key]} entry
+;; --- Unified Entry Card (Fixed Normal Size; In-Place Cursor on Hover + Floating Right Panel) ---
+
+(defn- entry-row-card
+  [entry {:keys [is-editing? obs-index obs-count dragging-id drag-over-id
+                 animating-completed animating-moved active-tags tag-colors
+                 mru-tags entry-tag-input open-dropdown]}]
+  (let [{:keys [id type time text tags recurrence display-date display-completed?
+                occurrence-key orig-occurrence-key overdue? overdue-source-date]} entry
         occ-key (or occurrence-key id)
         is-obs? (= type :observation)
         is-task? (= type :task)
         is-event? (= type :event)
+        is-overdue? (boolean overdue?)
         rec? (model/recurring-entry? entry)
         completed? (if is-task? (boolean display-completed?) false)
-        just-completed? (contains? animating-completed occ-key)
+        just-completed? (or (contains? animating-completed occ-key)
+                            (and orig-occurrence-key (contains? animating-completed orig-occurrence-key)))
         just-moved? (contains? animating-moved id)
         multi-obs? (and is-obs? (> (or obs-count 0) 1))
         can-up? (and multi-obs? (> obs-index 0))
         can-down? (and multi-obs? (< obs-index (dec obs-count)))
         formatted-time (when is-event? (dates/format-time-12h time))]
-    [:div.entry-card.is-compact
+    [:div.entry-row-wrap
      {:replicant/key occ-key
-      :class [(str "entry-" (name type))
-              (when (and is-task? completed?) "is-completed")
-              (when (= dragging-id id) "is-dragging")
-              (when (= drag-over-id id) "is-drag-over")
-              (when just-completed? "is-just-completed")
-              (when just-moved? "is-just-moved")]
-      :draggable "true"
-      :title "Click to edit · Drag to reorder or move to another date"
-      :on {:click [[:event/stop-propagation] [:entry/select id occ-key]]
-           :dragstart [[:event/set-drag-data id] [:entry/drag-start id]]
-           :dragover [[:event/prevent-default] [:event/stop-propagation] [:entry/drag-over id]]
-           :drop [[:event/prevent-default] [:event/stop-propagation] [:entry/drop id]]
-           :dragend [[:entry/drag-end]]}}
+      :class (when is-editing? "is-active-row")
+      :on {:mouseenter [[:entry/hover-enter id occ-key]]}}
 
-     ;; Drag handle grip
-     [:span.drag-grip {:aria-hidden "true"} (icon-grip)]
+     [:div.entry-card.is-compact
+      {:class [(str "entry-" (name type))
+               (when is-overdue? "is-overdue")
+               (when is-editing? "is-editing")
+               (when (and is-task? completed?) "is-completed")
+               (when (= dragging-id id) "is-dragging")
+               (when (= drag-over-id id) "is-drag-over")
+               (when just-completed? "is-just-completed")
+               (when just-moved? "is-just-moved")]
+       :draggable "true"
+       :title "Hover to type · Drag grip to reorder or move to another date"
+       :on {:click [[:event/stop-propagation] [:entry/select id occ-key]]
+            :dragstart [[:event/set-drag-data id] [:entry/drag-start id]]
+            :dragover [[:event/prevent-default] [:event/stop-propagation] [:entry/drag-over id]]
+            :drop [[:event/prevent-default] [:event/stop-propagation] [:entry/drop id]]
+            :dragend [[:entry/drag-end]]}}
 
-     ;; Category-specific leading marker
-     (cond
-       is-event?
-       [:div.entry-leading.event-leading
-        [:span.event-dot]
-        [:span.event-time (if (str/blank? formatted-time) "All day" formatted-time)]]
+      ;; Drag handle grip (always available, even while editing)
+      [:span.drag-grip {:aria-hidden "true"} (icon-grip)]
 
-       is-task?
-       [:label.task-checkbox-wrap
-        {:on {:click [[:event/stop-propagation]]}}
-        [:input.task-checkbox
-         {:type "checkbox"
-          :checked completed?
-          :aria-label (str "Mark \"" text "\" as " (if completed? "incomplete" "completed"))
-          :on {:click [[:event/stop-propagation]]
-               :change [[:event/stop-propagation] [:entry/toggle-task id (or display-date (:date entry))]]}}]
-        [:span.checkbox-box]]
+      ;; Category-specific leading marker
+      (cond
+        is-event?
+        [:div.entry-leading.event-leading
+         [:span.event-dot]
+         [:span.event-time (if (str/blank? formatted-time) "All day" formatted-time)]]
 
-       is-obs?
-       [:div.entry-leading.obs-leading
-        [:span.obs-bullet]])
+        is-task?
+        [:label.task-checkbox-wrap
+         {:on {:click [[:event/stop-propagation]]}}
+         [:input.task-checkbox
+          {:type "checkbox"
+           :checked completed?
+           :aria-label (str "Mark \"" text "\" as " (if completed? "incomplete" "completed"))
+           :on {:click [[:event/stop-propagation]]
+                :change [[:event/stop-propagation] [:entry/toggle-task id (or display-date (:date entry))]]}}]
+         [:span.checkbox-box]]
 
-     ;; Entry text + recurrence badge + tags
-     [:div.entry-content
-      [:div.entry-text
-       (if (str/blank? text)
-         [:span.entry-placeholder "(Empty entry — click to edit)"]
-         text)]
-      (when (or rec? (seq tags))
-        [:div.entry-meta-badges
-         (when rec?
-           [:span.recurrence-badge
-            {:class (when is-event? "is-event")}
-            (icon-repeat)
-            [:span (dates/format-recurrence-label recurrence)]])
-         (for [tag tags]
-           [:button.tag-chip
-            {:replicant/key tag
-             :type "button"
-             :class [(tag-color-class tag tag-colors)
-                     (when (contains? active-tags tag) "is-active")]
-             :title (str "Filter by " tag)
-             :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter tag]]}}
-            tag])])]
+        is-obs?
+        [:div.entry-leading.obs-leading
+         [:span.obs-bullet]])
 
-     ;; Subtle trailing controls for observation ordering
-     (when multi-obs?
-       [:div.entry-actions
-        {:on {:click [[:event/stop-propagation]]}}
-        [:button.icon-btn.btn-xs
-         {:type "button"
-          :disabled (not can-up?)
-          :title "Move up"
-          :aria-label "Move observation up"
-          :on {:click [[:event/stop-propagation] [:entry/move-observation id :up]]}}
-         (icon-arrow-up)]
-        [:button.icon-btn.btn-xs
-         {:type "button"
-          :disabled (not can-down?)
-          :title "Move down"
-          :aria-label "Move observation down"
-          :on {:click [[:event/stop-propagation] [:entry/move-observation id :down]]}}
-         (icon-arrow-down)]])]))
+      ;; Entry text — switches cleanly to same-size auto-growing inline textarea on hover!
+      [:div.entry-content
+       (if is-editing?
+         [:textarea.inline-entry-textarea
+          {:replicant/key (str "inline-ta-" occ-key)
+           :rows 1
+           :placeholder (case type
+                          :event "What's happening?"
+                          :task "What needs to be done?"
+                          "Write an observation…")
+           :value (or text "")
+           :replicant/on-mount [[:dom/focus-end :dom/node]]
+           :on {:click [[:event/stop-propagation]]
+                :input [[:entry/update-field id :text :event/target.value]
+                        [:dom/auto-resize :dom/node]]
+                :keydown [[:entry/editor-keydown :event/key :event/meta-or-ctrl?]]}}]
+         [:div.entry-text
+          (if (str/blank? text)
+            [:span.entry-placeholder "(Empty entry — hover to type)"]
+            text)])
+       (when (or is-overdue? rec? (seq tags))
+         [:div.entry-meta-badges
+          (when (and is-overdue? overdue-source-date)
+            [:span.overdue-date-badge
+             (dates/format-short-date overdue-source-date)])
+          (when rec?
+            [:span.recurrence-badge
+             {:class (when is-event? "is-event")}
+             (icon-repeat)
+             [:span (dates/format-recurrence-label recurrence)]])
+          (for [tag tags]
+            [:button.tag-chip
+             {:replicant/key tag
+              :type "button"
+              :class [(tag-color-class tag tag-colors)
+                      (when (contains? active-tags tag) "is-active")]
+              :title (str "Filter by " tag)
+              :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter tag]]}}
+             tag])])]
+
+      ;; Subtle trailing controls for observation ordering (when not hovered)
+      (when (and multi-obs? (not is-editing?))
+        [:div.entry-actions
+         {:on {:click [[:event/stop-propagation]]}}
+         [:button.icon-btn.btn-xs
+          {:type "button"
+           :disabled (not can-up?)
+           :title "Move up"
+           :aria-label "Move observation up"
+           :on {:click [[:event/stop-propagation] [:entry/move-observation id :up]]}}
+          (icon-arrow-up)]
+         [:button.icon-btn.btn-xs
+          {:type "button"
+           :disabled (not can-down?)
+           :title "Move down"
+           :aria-label "Move observation down"
+           :on {:click [[:event/stop-propagation] [:entry/move-observation id :down]]}}
+          (icon-arrow-down)]])]
+
+     ;; Floating inspector panel positioned to the right of the hovered entry
+     (when (and is-editing? (nil? dragging-id))
+       (entry-side-panel entry {:obs-index obs-index
+                                :obs-count obs-count
+                                :mru-tags mru-tags
+                                :tag-colors tag-colors
+                                :entry-tag-input entry-tag-input
+                                :open-dropdown open-dropdown}))]))
 
 ;; --- Inline & Modal Composer ---
 
-(defn- composer-card [{:keys [date type time text tags tag-input recurrence mode]} mru-tags tag-colors modal?]
+(defn- composer-card
+  [{:keys [date type time text tags tag-input recurrence mode]} mru-tags tag-colors open-dropdown modal?]
   (let [rec-supported? (model/recurrence-supported? type)]
     [:div.composer-card
      {:class [(str "entry-" (name type))
@@ -638,19 +857,19 @@
            :value (or time "")
            :on {:change [[:composer/update-field :time :event/target.value]]}}])
        (when rec-supported?
-         (let [selected-rec (dates/recurrence-select-value recurrence)]
-           [:select.meta-input.recurrence-select
-            {:aria-label "Repeat"
-             :value selected-rec
-             :on {:change [[:composer/set-recurrence-mode :event/target.value]]}}
-            (for [opt dates/recurrence-options]
-              [:option {:replicant/key opt
-                        :value opt
-                        :selected (= opt selected-rec)}
-               (get dates/recurrence-labels opt)])]))]]
+         (repeat-hover-dropdown
+          {:recurrence recurrence
+           :dropdown-id :composer-repeat
+           :open-dropdown open-dropdown
+           :on-select (fn [opt] [:composer/set-recurrence-mode opt])}))]]
 
      (when rec-supported?
        (weekday-picker recurrence (fn [day-key] [:composer/toggle-recurrence-day day-key])))
+     (when rec-supported?
+       (custom-recurrence-editor
+        {:recurrence recurrence
+         :anchor-date date
+         :on-update (fn [field val] [:composer/update-custom-recurrence field val])}))
 
      [:textarea.editor-textarea.composer-textarea
       {:replicant/key (str "composer-" (name mode) "-" date)
@@ -670,6 +889,8 @@
        :all-mru-tags mru-tags
        :tag-colors tag-colors
        :input-val tag-input
+       :dropdown-id :composer-tags
+       :open-dropdown open-dropdown
        :on-add (fn [tag] [:composer/add-tag tag])
        :on-remove (fn [tag] [:composer/remove-tag tag])
        :on-input (fn [val] [:composer/update-field :tag-input val])
@@ -691,7 +912,7 @@
          :on {:click [[:event/stop-propagation] [:composer/submit]]}}
         "Add"]]]]))
 
-(defn- modal-composer [composer mru-tags tag-colors]
+(defn- modal-composer [composer mru-tags tag-colors open-dropdown]
   (when (and composer (= (:mode composer) :modal))
     [:div.modal-backdrop
      {:on {:click [[:event/stop-propagation] [:composer/cancel]]}}
@@ -702,23 +923,40 @@
        :on {:click [[:event/stop-propagation]]}}
       [:div.modal-header
        [:h2.modal-title "New Entry"]]
-      (composer-card composer mru-tags tag-colors true)]]))
+      (composer-card composer mru-tags tag-colors open-dropdown true)]]))
 
 ;; --- Google Tasks Import Modal ---
 
+(def ^:private google-takeout-tasks-url
+  "https://takeout.google.com/settings/takeout/custom/tasks")
+
 (defn- gtasks-import-modal [tasks-import]
   (when tasks-import
-    (let [{:keys [status lists selected-list-id include-completed? error]} tasks-import]
+    (let [{:keys [status lists selected-list-id include-completed? include-stale-recurring? error
+                  preview-items completed-scanned stale-skipped-count list-name
+                  takeout-lists takeout-selected-ids takeout-file-name]} tasks-import
+          selected-count (count (filter :selected? preview-items))
+          auto-rec-count (count (filter :auto-detected? preview-items))
+          takeout-sel-count (count (or takeout-selected-ids #{}))]
       [:div.modal-backdrop
        {:on {:click [[:event/stop-propagation] [:gtasks/close]]}}
        [:div.modal-dialog.gtasks-dialog
-        {:role "dialog"
+        {:class (when (= status :preview) "is-wide")
+         :role "dialog"
          :aria-modal "true"
          :aria-label "Import from Google Tasks"
          :on {:click [[:event/stop-propagation]]}}
         [:div.modal-header
          [:h2.modal-title "Import from Google Tasks"]
-         [:p.modal-subtitle "Import tasks from a Google Tasks list into your Lifestream spreadsheet."]]
+         [:p.modal-subtitle
+          (case status
+            :preview
+            (str "Review tasks from \"" (or list-name "Google Tasks") "\" and adjust any repeat cadences before importing.")
+
+            :takeout-lists
+            (str "Select which task lists from " (or takeout-file-name "Tasks.json") " to import.")
+
+            "Import tasks from a Google Tasks list or a Google Takeout Tasks.json export.")]]
 
         (case status
           :loading-lists
@@ -727,6 +965,20 @@
           :error
           [:div.gtasks-body
            [:div.auth-error {:role "alert"} (or error "Could not load Google Tasks.")]
+           [:div.gtasks-takeout-row
+            [:a.btn.btn-secondary.btn-sm.gtasks-takeout-link
+             {:href google-takeout-tasks-url
+              :target "_blank"
+              :rel "noopener noreferrer"}
+             (icon-external)
+             [:span "Open Google Takeout (Tasks)"]]
+            [:label.btn.btn-secondary.btn-sm.gtasks-file-label
+             [:span "Load Tasks.json"]
+             [:input.gtasks-file-input
+              {:type "file"
+               :accept ".json,application/json"
+               :on {:change [[:event/stop-propagation]
+                             [:gtasks/load-takeout-file :event/first-file]]}}]]]
            [:div.editor-footer
             [:span]
             [:div.editor-footer-right
@@ -739,12 +991,160 @@
                :on {:click [[:event/stop-propagation] [:gtasks/open]]}}
               "Retry"]]]]
 
+          :takeout-lists
+          [:div.gtasks-body
+           [:div.gtasks-takeout-list-header
+            [:span.gtasks-takeout-count
+             (str takeout-sel-count " of " (count takeout-lists) " list"
+                  (when (not= (count takeout-lists) 1) "s") " selected")]
+            [:div.gtasks-takeout-list-actions
+             [:button.inline-link-btn
+              {:type "button"
+               :on {:click [[:event/stop-propagation] [:gtasks/select-all-takeout-lists]]}}
+              "Select all"]
+             [:button.inline-link-btn
+              {:type "button"
+               :on {:click [[:event/stop-propagation] [:gtasks/clear-takeout-lists]]}}
+              "Clear"]]]
+
+           [:div.gtasks-preview-list
+            (for [{:keys [id title items recurrences]} takeout-lists]
+              (let [checked? (contains? (set takeout-selected-ids) id)
+                    total-n (count items)
+                    active-n (count (filter #(and (not= "completed" (:status %))
+                                                  (not= "PAST_HIDDEN" (:visibility %))
+                                                  (not (and (str/blank? (:title %))
+                                                            (str/blank? (:notes %)))))
+                                            items))
+                    rec-n (count (remove :stopped recurrences))]
+                [:label.gtasks-takeout-list-row
+                 {:replicant/key id
+                  :class (when-not checked? "is-unselected")}
+                 [:input {:type "checkbox"
+                          :checked checked?
+                          :on {:change [[:event/stop-propagation] [:gtasks/toggle-takeout-list id]]}}]
+                 [:div.gtasks-preview-info
+                  [:span.gtasks-preview-title title]
+                  [:span.gtasks-preview-meta
+                   (str active-n " active"
+                        (when (pos? rec-n) (str " · " rec-n " repeating"))
+                        " · " total-n " total")]]]))]
+
+           [:label.gtasks-checkbox-row
+            [:input {:type "checkbox"
+                     :checked (boolean include-completed?)
+                     :on {:change [[:event/stop-propagation] [:gtasks/toggle-include-completed]]}}]
+            [:span "Include already-completed one-off tasks"]]
+
+           [:label.gtasks-checkbox-row
+            [:input {:type "checkbox"
+                     :checked (boolean include-stale-recurring?)
+                     :on {:change [[:event/stop-propagation] [:gtasks/toggle-include-stale-recurring]]}}]
+            [:span "Include old/stopped repeating tasks (completed long ago)"]]
+
+           [:div.editor-footer
+            [:button.btn.btn-ghost.btn-sm
+             {:type "button"
+              :on {:click [[:event/stop-propagation] [:gtasks/back-to-lists]]}}
+             "← Back"]
+            [:div.editor-footer-right
+             [:button.btn.btn-ghost.btn-sm
+              {:type "button"
+               :on {:click [[:event/stop-propagation] [:gtasks/close]]}}
+              "Cancel"]
+             [:button.btn.btn-primary.btn-sm
+              {:type "button"
+               :disabled (zero? takeout-sel-count)
+               :on {:click [[:event/stop-propagation] [:gtasks/preview-takeout-selected]]}}
+              (str "Preview " takeout-sel-count " List" (when (not= takeout-sel-count 1) "s"))]]]]
+
+          :preview
+          [:div.gtasks-body
+           [:div.gtasks-preview-summary
+            [:strong (str (count preview-items) " task" (when (not= (count preview-items) 1) "s") " found")]
+            [:span
+             (str " · " auto-rec-count " auto-detected repeating"
+                  (when (pos? (or stale-skipped-count 0))
+                    (str " · " stale-skipped-count " old/stopped skipped"))
+                  " (scanned " (or completed-scanned 0) " completed record"
+                  (when (not= completed-scanned 1) "s") ")")]]
+
+           [:p.field-hint
+            "Tasks with the exact same title and description are collapsed into a single task. "
+            "Adjust any task's repeat cadence below before importing."]
+
+           (if (empty? preview-items)
+             [:div.gtasks-status "No tasks found in this selection."]
+             [:div.gtasks-preview-list
+              (for [{:keys [id entry selected? already-imported? auto-detected? recovered? stale? recurrence]} preview-items]
+                (let [sel-val (dates/recurrence-select-value recurrence)]
+                  [:div.gtasks-preview-row
+                   {:replicant/key id
+                    :class (when-not selected? "is-unselected")}
+                   [:div.gtasks-preview-row-top
+                    [:label.gtasks-preview-check
+                     [:input {:type "checkbox"
+                              :checked (boolean selected?)
+                              :on {:change [[:event/stop-propagation] [:gtasks/toggle-preview-item id]]}}]
+                     [:div.gtasks-preview-info
+                      [:span.gtasks-preview-title (:text entry)]
+                      [:span.gtasks-preview-meta
+                       (dates/format-short-date (:date entry))
+                       (when stale?
+                         [:span.gtasks-badge.is-existing "Old/stopped repeating"])
+                       (when (and recovered? (not stale?))
+                         [:span.gtasks-badge.is-recovered "Recovered repeating"])
+                       (when (and auto-detected? (not recovered?) (not stale?))
+                         [:span.gtasks-badge.is-detected "Auto-detected repeat"])
+                       (when already-imported?
+                         [:span.gtasks-badge.is-existing "Already imported"])]]]
+                    [:select.meta-input.gtasks-repeat-select
+                     {:aria-label (str "Repeat cadence for " (:text entry))
+                      :value sel-val
+                      :on {:change [[:event/stop-propagation]
+                                    [:gtasks/set-preview-recurrence id :event/target.value]]}}
+                     (for [opt dates/recurrence-options]
+                       [:option {:replicant/key (if (str/blank? opt) "none" opt)
+                                 :value opt
+                                 :selected (= opt sel-val)}
+                        (get dates/recurrence-labels opt opt)])]]
+                   (when (dates/custom-days-recurrence? recurrence)
+                     [:div.gtasks-preview-weekdays
+                      (weekday-picker recurrence (fn [day-key] [:gtasks/toggle-preview-day id day-key]))])
+                   (when (dates/custom-recurrence? recurrence)
+                     [:div.gtasks-preview-weekdays
+                      (custom-recurrence-editor
+                       {:recurrence recurrence
+                        :anchor-date (:date entry)
+                        :on-update (fn [field val] [:gtasks/update-preview-custom-recurrence id field val])})])]))])
+
+           [:div.editor-footer
+            [:button.btn.btn-ghost.btn-sm
+             {:type "button"
+              :on {:click [[:event/stop-propagation] [:gtasks/back-to-lists]]}}
+             "← Back"]
+            [:div.editor-footer-right
+             [:button.btn.btn-ghost.btn-sm
+              {:type "button"
+               :on {:click [[:event/stop-propagation] [:gtasks/close]]}}
+              "Cancel"]
+             [:button.btn.btn-primary.btn-sm
+              {:type "button"
+               :disabled (zero? selected-count)
+               :on {:click [[:event/stop-propagation] [:gtasks/confirm-import]]}}
+              (str "Import " selected-count " Task" (when (not= selected-count 1) "s"))]]]]
+
           [:div.gtasks-body
            [:label.field-label {:for "gtasks-list-select"} "Google Tasks list"]
            [:select#gtasks-list-select.text-input
             {:value (or selected-list-id "")
              :disabled (= status :importing)
              :on {:change [[:event/stop-propagation] [:gtasks/select-list :event/target.value]]}}
+            (when (> (count lists) 1)
+              [:option {:replicant/key "__all__"
+                        :value "__all__"
+                        :selected (= "__all__" selected-list-id)}
+               (str "All lists (" (count lists) ")")])
             (for [lst lists]
               [:option {:replicant/key (:id lst)
                         :value (:id lst)
@@ -756,9 +1156,41 @@
                      :checked (boolean include-completed?)
                      :disabled (= status :importing)
                      :on {:change [[:event/stop-propagation] [:gtasks/toggle-include-completed]]}}]
-            [:span "Include already-completed tasks"]]
+            [:span "Include already-completed one-off tasks"]]
 
-           [:p.field-hint "Repeating tasks are automatically detected from past completed occurrences (Google's Tasks API does not expose repeat rules for brand-new tasks with no history yet). Already-imported tasks are skipped automatically."]
+           [:label.gtasks-checkbox-row
+            [:input {:type "checkbox"
+                     :checked (boolean include-stale-recurring?)
+                     :disabled (= status :importing)
+                     :on {:change [[:event/stop-propagation] [:gtasks/toggle-include-stale-recurring]]}}]
+            [:span "Include old/stopped repeating tasks (completed long ago)"]]
+
+           [:div.gtasks-takeout-box
+            [:p.field-hint
+             "Google's Tasks API omits some long-running repeating tasks (Google Issue #273870211). "
+             "For a complete import, export Tasks from "
+             [:a.gtasks-inline-link
+              {:href google-takeout-tasks-url
+               :target "_blank"
+               :rel "noopener noreferrer"}
+              "Google Takeout"]
+             " and load the downloaded Tasks.json file:"]
+
+            [:div.gtasks-takeout-row
+             [:a.btn.btn-secondary.btn-sm.gtasks-takeout-link
+              {:href google-takeout-tasks-url
+               :target "_blank"
+               :rel "noopener noreferrer"}
+              (icon-external)
+              [:span "Export on Google Takeout"]]
+             [:label.btn.btn-secondary.btn-sm.gtasks-file-label
+              [:span "Load Tasks.json"]
+              [:input.gtasks-file-input
+               {:type "file"
+                :accept ".json,application/json"
+                :disabled (= status :importing)
+                :on {:change [[:event/stop-propagation]
+                              [:gtasks/load-takeout-file :event/first-file]]}}]]]]
 
            [:div.editor-footer
             [:span]
@@ -772,13 +1204,166 @@
               {:type "button"
                :disabled (or (= status :importing) (str/blank? selected-list-id))
                :on {:click [[:event/stop-propagation] [:gtasks/run-import]]}}
-              (if (= status :importing) "Importing…" "Import Tasks")]]]])]])))
+              (if (= status :importing) "Loading Tasks…" "Preview & Import")]]]])]])))
+
+;; --- Google Calendar Import Modal ---
+
+(def ^:private calendar-range-options
+  [["upcoming" "Today & upcoming"]
+   ["past-30d" "Last 30 days & upcoming"]
+   ["past-year" "Last year & upcoming"]
+   ["all" "All events"]])
+
+(defn- gcal-import-modal [calendar-import]
+  (when calendar-import
+    (let [{:keys [status calendars selected-calendar-id range error
+                  preview-items calendar-name]} calendar-import
+          selected-count (count (filter :selected? preview-items))
+          repeating-count (count (filter #(not (str/blank? (:recurrence %))) preview-items))]
+      [:div.modal-backdrop
+       {:on {:click [[:event/stop-propagation] [:gcal/close]]}}
+       [:div.modal-dialog.gtasks-dialog
+        {:class (when (= status :preview) "is-wide")
+         :role "dialog"
+         :aria-modal "true"
+         :aria-label "Import from Google Calendar"
+         :on {:click [[:event/stop-propagation]]}}
+        [:div.modal-header
+         [:h2.modal-title "Import from Google Calendar"]
+         [:p.modal-subtitle
+          (if (= status :preview)
+            (str "Review events from \"" (or calendar-name "Google Calendar") "\" before importing.")
+            "Import events (including repeating rules and times) from a Google Calendar into Lifestream.")]]
+
+        (case status
+          :loading-calendars
+          [:div.gtasks-status "Connecting to Google Calendar and loading your calendars…"]
+
+          :error
+          [:div.gtasks-body
+           [:div.auth-error {:role "alert"} (or error "Could not load Google Calendar.")]
+           [:div.editor-footer
+            [:span]
+            [:div.editor-footer-right
+             [:button.btn.btn-ghost.btn-sm
+              {:type "button"
+               :on {:click [[:event/stop-propagation] [:gcal/close]]}}
+              "Close"]
+             [:button.btn.btn-primary.btn-sm
+              {:type "button"
+               :on {:click [[:event/stop-propagation] [:gcal/open]]}}
+              "Retry"]]]]
+
+          :preview
+          [:div.gtasks-body
+           [:div.gtasks-preview-summary
+            [:strong (str (count preview-items) " event" (when (not= (count preview-items) 1) "s") " found")]
+            [:span (str " · " repeating-count " repeating")]]
+
+           (if (empty? preview-items)
+             [:div.gtasks-status "No events found in this time range."]
+             [:div.gtasks-preview-list
+              (for [{:keys [id entry selected? already-imported? auto-detected? recurrence]} preview-items]
+                (let [sel-val (dates/recurrence-select-value recurrence)
+                      t-label (let [ft (dates/format-time-12h (:time entry))]
+                                (if (str/blank? ft) "All day" ft))]
+                  [:div.gtasks-preview-row
+                   {:replicant/key id
+                    :class (when-not selected? "is-unselected")}
+                   [:div.gtasks-preview-row-top
+                    [:label.gtasks-preview-check
+                     [:input {:type "checkbox"
+                              :checked (boolean selected?)
+                              :on {:change [[:event/stop-propagation] [:gcal/toggle-preview-item id]]}}]
+                     [:div.gtasks-preview-info
+                      [:span.gtasks-preview-title (:text entry)]
+                      [:span.gtasks-preview-meta
+                       (str (dates/format-short-date (:date entry)) " · " t-label)
+                       (when auto-detected?
+                         [:span.gtasks-badge.is-detected "Repeating"])
+                       (when already-imported?
+                         [:span.gtasks-badge.is-existing "Already imported"])]]]
+                    [:select.meta-input.gtasks-repeat-select
+                     {:aria-label (str "Repeat cadence for " (:text entry))
+                      :value sel-val
+                      :on {:change [[:event/stop-propagation]
+                                    [:gcal/set-preview-recurrence id :event/target.value]]}}
+                     (for [opt dates/recurrence-options]
+                       [:option {:replicant/key (if (str/blank? opt) "none" opt)
+                                 :value opt
+                                 :selected (= opt sel-val)}
+                        (get dates/recurrence-labels opt opt)])]]
+                   (when (dates/custom-days-recurrence? recurrence)
+                     [:div.gtasks-preview-weekdays
+                      (weekday-picker recurrence (fn [day-key] [:gcal/toggle-preview-day id day-key]))])
+                   (when (dates/custom-recurrence? recurrence)
+                     [:div.gtasks-preview-weekdays
+                      (custom-recurrence-editor
+                       {:recurrence recurrence
+                        :anchor-date (:date entry)
+                        :on-update (fn [field val] [:gcal/update-preview-custom-recurrence id field val])})])]))])
+
+           [:div.editor-footer
+            [:button.btn.btn-ghost.btn-sm
+             {:type "button"
+              :on {:click [[:event/stop-propagation] [:gcal/back-to-calendars]]}}
+             "← Back"]
+            [:div.editor-footer-right
+             [:button.btn.btn-ghost.btn-sm
+              {:type "button"
+               :on {:click [[:event/stop-propagation] [:gcal/close]]}}
+              "Cancel"]
+             [:button.btn.btn-primary.btn-sm
+              {:type "button"
+               :disabled (zero? selected-count)
+               :on {:click [[:event/stop-propagation] [:gcal/confirm-import]]}}
+              (str "Import " selected-count " Event" (when (not= selected-count 1) "s"))]]]]
+
+          [:div.gtasks-body
+           [:label.field-label {:for "gcal-select"} "Google Calendar"]
+           [:select#gcal-select.text-input
+            {:value (or selected-calendar-id "")
+             :disabled (= status :importing)
+             :on {:change [[:event/stop-propagation] [:gcal/select-calendar :event/target.value]]}}
+            (for [cal calendars]
+              [:option {:replicant/key (:id cal)
+                        :value (:id cal)
+                        :selected (= (:id cal) selected-calendar-id)}
+               (str (:summary cal) (when (:primary? cal) " (Primary)"))])]
+
+           [:label.field-label {:for "gcal-range-select"} "Time range"]
+           [:select#gcal-range-select.text-input
+            {:value (or range "upcoming")
+             :disabled (= status :importing)
+             :on {:change [[:event/stop-propagation] [:gcal/select-range :event/target.value]]}}
+            (for [[rval rlabel] calendar-range-options]
+              [:option {:replicant/key rval
+                        :value rval
+                        :selected (= rval (or range "upcoming"))}
+               rlabel])]
+
+           [:p.field-hint "Recurring events keep their repeat rules automatically (daily, weekdays, weekly, specific days, monthly, or yearly). Already-imported events are deduplicated."]
+
+           [:div.editor-footer
+            [:span]
+            [:div.editor-footer-right
+             [:button.btn.btn-ghost.btn-sm
+              {:type "button"
+               :disabled (= status :importing)
+               :on {:click [[:event/stop-propagation] [:gcal/close]]}}
+              "Cancel"]
+             [:button.btn.btn-primary.btn-sm
+              {:type "button"
+               :disabled (or (= status :importing) (str/blank? selected-calendar-id))
+               :on {:click [[:event/stop-propagation] [:gcal/run-import]]}}
+              (if (= status :importing) "Loading Events…" "Preview & Import")]]]])]])))
 
 ;; --- Day Row in the Vertical Schedule Feed ---
 
 (defn- day-row [day state mru-tags]
   (let [{:keys [date entries observations today? past? month-header gap-days]} day
-        {:keys [editing-id editing-occ-key entry-tag-input composer dragging-id drag-over-id drag-over-date
+        {:keys [editing-id editing-occ-key open-dropdown entry-tag-input composer
+                dragging-id drag-over-id drag-over-date
                 animating-completed animating-moved active-tags tag-colors]} state
         has-entries? (boolean (seq entries))
         inline-composer? (and composer
@@ -832,23 +1417,21 @@
                                    (or (nil? editing-occ-key)
                                        (= editing-occ-key occ-key)
                                        (and (= editing-occ-key (:id e)) (not (:virtual-occurrence? e)))))]
-              (if is-editing?
-                (expanded-entry-card e {:obs-index obs-idx
-                                        :obs-count obs-count
-                                        :mru-tags mru-tags
-                                        :tag-colors tag-colors
-                                        :entry-tag-input entry-tag-input})
-                (compact-entry-card e {:obs-index obs-idx
-                                       :obs-count obs-count
-                                       :dragging-id dragging-id
-                                       :drag-over-id drag-over-id
-                                       :animating-completed animating-completed
-                                       :animating-moved animating-moved
-                                       :active-tags active-tags
-                                       :tag-colors tag-colors}))))])
+              (entry-row-card e {:is-editing? is-editing?
+                                 :obs-index obs-idx
+                                 :obs-count obs-count
+                                 :mru-tags mru-tags
+                                 :tag-colors tag-colors
+                                 :entry-tag-input entry-tag-input
+                                 :open-dropdown open-dropdown
+                                 :dragging-id dragging-id
+                                 :drag-over-id drag-over-id
+                                 :animating-completed animating-completed
+                                 :animating-moved animating-moved
+                                 :active-tags active-tags})))])
 
        (when inline-composer?
-         (composer-card composer mru-tags tag-colors false))
+         (composer-card composer mru-tags tag-colors open-dropdown false))
 
        (when-not inline-composer?
          [:div.day-quick-add
@@ -864,6 +1447,38 @@
            {:type "button"
             :on {:click [[:event/stop-propagation] [:composer/open date :task]]}}
            "+ Task"]])]]]))
+
+;; --- Overdue Tasks Section (Right Before Today) ---
+
+(defn- overdue-section [overdue-tasks state mru-tags]
+  (let [{:keys [editing-id editing-occ-key open-dropdown entry-tag-input
+                dragging-id drag-over-id animating-completed animating-moved
+                active-tags tag-colors]} state
+        cnt (count overdue-tasks)]
+    [:div.overdue-block {:replicant/key "overdue-section"}
+     [:section.day-row.is-overdue-section
+      {:aria-label "Overdue tasks"}
+      [:div.day-gutter.overdue-gutter
+       [:span.overdue-gutter-label "OVERDUE"]
+       [:span.overdue-count-badge (str cnt)]]
+      [:div.day-body
+       [:div.entries-stack
+        (for [t overdue-tasks]
+          (let [occ-key (:occurrence-key t)
+                is-editing? (and (= editing-id (:id t))
+                                 (= editing-occ-key occ-key))]
+            (entry-row-card t {:is-editing? is-editing?
+                               :obs-index nil
+                               :obs-count 0
+                               :mru-tags mru-tags
+                               :tag-colors tag-colors
+                               :entry-tag-input entry-tag-input
+                               :open-dropdown open-dropdown
+                               :dragging-id dragging-id
+                               :drag-over-id drag-over-id
+                               :animating-completed animating-completed
+                               :animating-moved animating-moved
+                               :active-tags active-tags})))]]]]))
 
 ;; --- Toast Notification ---
 
@@ -907,7 +1522,10 @@
                :active-tags (:active-tags state)
                :animating-completed (:animating-completed state)
                :composer-date (when (= :inline (get-in state [:composer :mode]))
-                                (get-in state [:composer :date]))})]
+                                (get-in state [:composer :date]))})
+        overdue-tasks (model/overdue-tasks-from-days days {:animating-completed (:animating-completed state)})
+        past-days (filter :past? days)
+        from-today-days (remove :past? days)]
     [:div.app-shell
      {:class (when (:android-mode? state) "is-android-app")
       :on {:click [[:entry/close-editor]]}}
@@ -921,7 +1539,11 @@
         "↑ Load earlier days"]]
 
       [:div.schedule-feed
-       (for [day days]
+       (for [day past-days]
+         (day-row day state mru-tags))
+       (when (seq overdue-tasks)
+         (overdue-section overdue-tasks state mru-tags))
+       (for [day from-today-days]
          (day-row day state mru-tags))]
 
       [:div.feed-edge-control.edge-bottom
@@ -930,8 +1552,9 @@
          :on {:click [[:event/stop-propagation] [:ui/load-later-days]]}}
         "↓ Load later days"]]]
 
-     (modal-composer (:composer state) mru-tags (:tag-colors state))
+     (modal-composer (:composer state) mru-tags (:tag-colors state) (:open-dropdown state))
      (gtasks-import-modal (:tasks-import state))
+     (gcal-import-modal (:calendar-import state))
      (toast-banner (:toast state))]))
 
 ;; --- Root App Component ---

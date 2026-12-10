@@ -496,15 +496,18 @@ object GoogleSheetsClient {
         return out.toString()
     }
 
-    fun fetchTasksInListJson(tasksToken: String, listId: String, includeCompleted: Boolean): String {
-        val out = JSONArray()
+    private fun fetchTasksPages(
+        tasksToken: String,
+        listId: String,
+        queryParams: String,
+        maxPages: Int
+    ): List<JSONObject> {
+        val itemsOut = mutableListOf<JSONObject>()
         var pageToken: String? = null
         var pages = 0
         do {
-            // Always fetch completed/hidden instances so Lifestream can infer repeating cadences
-            // from occurrence history; filtering by includeCompleted happens in model.cljc.
             val base = "https://tasks.googleapis.com/tasks/v1/lists/${enc(listId)}/tasks" +
-                "?maxResults=100&showCompleted=true&showHidden=true"
+                "?maxResults=100&$queryParams"
             val url = if (pageToken.isNullOrBlank()) base else "$base&pageToken=${enc(pageToken)}"
             val json = requestJson(tasksToken, url)
             val items = json.optJSONArray("items")
@@ -512,12 +515,108 @@ object GoogleSheetsClient {
                 for (i in 0 until items.length()) {
                     val item = items.optJSONObject(i) ?: continue
                     if (item.optBoolean("deleted", false)) continue
+                    itemsOut.add(item)
+                }
+            }
+            pageToken = json.optString("nextPageToken", "").takeIf { it.isNotBlank() }
+            pages++
+        } while (pageToken != null && pages < maxPages)
+        return itemsOut
+    }
+
+    fun fetchTasksInListJson(tasksToken: String, listId: String, includeCompleted: Boolean): String {
+        if (listId == "__all__") {
+            val listsArr = JSONArray(fetchTaskListsJson(tasksToken))
+            val groups = JSONArray()
+            for (i in 0 until listsArr.length()) {
+                val lst = listsArr.optJSONObject(i) ?: continue
+                val id = lst.optString("id", "")
+                val title = lst.optString("title", "Tasks")
+                if (id.isBlank()) continue
+                val itemsArr = JSONArray(fetchTasksInListJson(tasksToken, id, includeCompleted))
+                groups.put(
+                    JSONObject()
+                        .put("kind", "tasks#tasks")
+                        .put("id", id)
+                        .put("title", title)
+                        .put("items", itemsArr)
+                )
+            }
+            return JSONObject()
+                .put("kind", "tasks#taskLists")
+                .put("items", groups)
+                .toString()
+        }
+        // Fetch active tasks separately + full completed/hidden/assigned history so active items are
+        // never truncated by large historical lists while preserving recurrence history.
+        val allHistory = fetchTasksPages(tasksToken, listId, "showCompleted=true&showHidden=true&showAssigned=true", 50)
+        val activeOnly = fetchTasksPages(tasksToken, listId, "showCompleted=false&showHidden=false&showAssigned=true", 20)
+        val byId = LinkedHashMap<String, JSONObject>()
+        for (item in allHistory) {
+            val id = item.optString("id", "")
+            if (id.isNotBlank()) byId[id] = item
+        }
+        for (item in activeOnly) {
+            val id = item.optString("id", "")
+            if (id.isNotBlank()) byId[id] = item
+        }
+        val out = JSONArray()
+        for (item in byId.values) {
+            out.put(item)
+        }
+        return out.toString()
+    }
+
+    // --- Google Calendar API v3 (On-Demand Import) ---
+
+    fun fetchCalendarListJson(calendarToken: String): String {
+        val json = requestJson(
+            calendarToken,
+            "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=100"
+        )
+        val items = json.optJSONArray("items") ?: JSONArray()
+        val out = JSONArray()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val id = item.optString("id", "")
+            val summary = item.optString("summaryOverride", "").ifBlank {
+                item.optString("summary", "").ifBlank { id.ifBlank { "Calendar" } }
+            }
+            out.put(
+                JSONObject()
+                    .put("id", id)
+                    .put("summary", summary)
+                    .put("primary?", item.optBoolean("primary", false))
+            )
+        }
+        return out.toString()
+    }
+
+    fun fetchCalendarEventsJson(calendarToken: String, calendarId: String, timeMinIso: String?): String {
+        val out = JSONArray()
+        var pageToken: String? = null
+        var pages = 0
+        val minParam = if (!timeMinIso.isNullOrBlank()) {
+            "&timeMin=${enc("${timeMinIso}T00:00:00Z")}"
+        } else {
+            ""
+        }
+        do {
+            val base = "https://www.googleapis.com/calendar/v3/calendars/${enc(calendarId)}/events" +
+                "?maxResults=250&showDeleted=false$minParam"
+            val url = if (pageToken.isNullOrBlank()) base else "$base&pageToken=${enc(pageToken)}"
+            val json = requestJson(calendarToken, url)
+            val items = json.optJSONArray("items")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    if (item.optString("status", "") == "cancelled") continue
                     out.put(item)
                 }
             }
             pageToken = json.optString("nextPageToken", "").takeIf { it.isNotBlank() }
             pages++
-        } while (pageToken != null && pages < 20)
+        } while (pageToken != null && pages < 10)
         return out.toString()
     }
 }

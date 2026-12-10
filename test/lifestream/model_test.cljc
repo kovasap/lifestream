@@ -150,19 +150,37 @@
       (is (= 1 (count (model/visible-entries entries {:active-tags #{"work" "urgent"}}))))
       (is (= 0 (count (model/visible-entries entries {:active-tags #{"work" "health"}}))))))
 
-  (testing "Google Tasks import detects repeating schedules and deduplicates"
+  (testing "Google Tasks import detects repeating schedules (even with gaps/jitter/completed dates) and deduplicates"
     (is (= "daily" (model/infer-recurrence-from-dates ["2026-12-01" "2026-12-02" "2026-12-03"])))
+    ;; Daily with a skipped day
+    (is (= "daily" (model/infer-recurrence-from-dates ["2026-12-01" "2026-12-02" "2026-12-04" "2026-12-05" "2026-12-06"])))
     (is (= "weekly" (model/infer-recurrence-from-dates ["2026-11-17" "2026-11-24" "2026-12-01"])))
+    ;; Weekly with a skipped week or 1-day reschedule jitter
+    (is (= "weekly" (model/infer-recurrence-from-dates ["2026-11-03" "2026-11-10" "2026-11-24" "2026-12-01"])))
+    (is (= "weekly" (model/infer-recurrence-from-dates ["2026-11-03" "2026-11-10" "2026-11-18" "2026-11-24" "2026-12-01"])))
     (is (= "weekdays" (model/infer-recurrence-from-dates ["2026-12-03" "2026-12-04" "2026-12-07" "2026-12-08"])))
     (is (= "days:mon,tue,thu" (model/infer-recurrence-from-dates ["2026-11-30" "2026-12-01" "2026-12-03" "2026-12-07"])))
+    ;; Custom weekdays with a skipped holiday
+    (is (= "days:mon,wed,fri" (model/infer-recurrence-from-dates ["2026-11-16" "2026-11-18" "2026-11-20" "2026-11-23" "2026-11-27" "2026-11-30" "2026-12-02"])))
     (is (= "monthly" (model/infer-recurrence-from-dates ["2026-01-31" "2026-02-28" "2026-03-31"])))
+    (is (= "monthly" (model/infer-recurrence-from-dates ["2026-01-15" "2026-02-15" "2026-04-15" "2026-05-15"])))
+    ;; Nth-weekday monthly (e.g. 1st Monday: diffs 28, 28, 35)
+    (is (= "monthly" (model/infer-recurrence-from-dates ["2026-01-05" "2026-02-02" "2026-03-02" "2026-04-06"])))
     (is (= "yearly" (model/infer-recurrence-from-dates ["2025-12-01" "2026-12-01"])))
     (is (= "" (model/infer-recurrence-from-dates ["2026-12-01" "2026-12-04" "2026-12-19"])))
     (is (= "days:mon,tue,thu" (model/parse-rrule "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,TH")))
+    (is (= "every:2w:sun" (model/parse-rrule "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=SU")))
+    (is (= "every:3m:1thu" (model/parse-rrule "RRULE:FREQ=MONTHLY;INTERVAL=3;BYDAY=1TH")))
+    (is (= "every:2m:28" (model/parse-rrule "RRULE:FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=28")))
+    (is (= "every:3d" (model/parse-rrule "RRULE:FREQ=DAILY;INTERVAL=3")))
 
-    (let [gtasks [{:id "v1" :title "Take vitamins" :due "2026-12-01T00:00:00.000Z" :status "completed"}
+    ;; Completed instances missing :due fall back to :completed date; exact same title+notes collapses to 1 task
+    (let [gtasks [{:id "v1" :title "Take vitamins" :completed "2026-12-01T15:00:00.000Z" :status "completed"}
                   {:id "v2" :title "Take vitamins" :due "2026-12-02T00:00:00.000Z" :status "completed"}
                   {:id "v3" :title "Take vitamins" :due "2026-12-03T00:00:00.000Z" :status "needsAction"}
+                  ;; Repeated irregular copies with exact same title + description MUST collapse into 1 single task!
+                  {:id "dup1" :title "Buy tea" :notes "Green tea" :due "2026-11-01T00:00:00.000Z" :status "completed"}
+                  {:id "dup2" :title "Buy tea" :notes "Green tea" :due "2026-11-12T00:00:00.000Z" :status "needsAction"}
                   {:id "abc" :title "Buy tea" :notes "Green tea" :due "2026-12-03T00:00:00.000Z" :status "needsAction"}
                   {:id "def" :title "One-off done" :status "completed"}]
           converted (model/convert-google-tasks gtasks {:today "2026-12-02"
@@ -170,17 +188,182 @@
                                                         :include-completed? false})
           res1 (model/merge-imported-tasks [] converted)
           res2 (model/merge-imported-tasks (:entries res1) converted)
-          vitamins (model/find-entry (:entries res1) "gtask-rec-v1")]
+          vitamins (model/find-entry (:entries res1) "gtask-rec-v1")
+          tea (first (filter #(= "Buy tea\nGreen tea" (:text %)) (:entries res1)))
+          ;; Previously imported single non-repeating instance upgrades in place without duplication
+          existing-single [(model/make-entry {:id "gtask-v3" :type :task :date "2026-12-03" :text "Take vitamins" :recurrence ""})]
+          upgraded (model/merge-imported-tasks existing-single converted)
+          upgraded-vitamins (model/find-entry (:entries upgraded) "gtask-v3")]
       (is (= 2 (:imported-count res1)))
       (is (= 1 (:recurring-count res1)))
       (is (some? vitamins))
       (is (= "daily" (:recurrence vitamins)))
       (is (= "2026-12-03" (:date vitamins)))
-      (is (= "2026-12-03" (:date (model/find-entry (:entries res1) "gtask-abc"))))
-      (is (= ["reminders"] (:tags (model/find-entry (:entries res1) "gtask-abc"))))
+      (is (some? tea))
+      (is (= ["reminders"] (:tags tea)))
       (is (nil? (model/find-entry (:entries res1) "gtask-def")))
       (is (= 0 (:imported-count res2)))
-      (is (= 2 (:skipped-count res2))))))
+      (is (= 2 (:skipped-count res2)))
+      ;; Upgraded in place!
+      (is (= 1 (:updated-count upgraded)))
+      (is (= 1 (:imported-count upgraded)))
+      (is (= 1 (:recurring-count upgraded)))
+      (is (= "daily" (:recurrence upgraded-vitamins)))
+      (is (nil? (model/find-entry (:entries upgraded) "gtask-rec-v1"))))
+
+    ;; Recent completed-only recurring series recovers; old/stopped series is skipped unless opted in
+    (let [recent-vlog [{:id "vl1" :title "Vlog" :due "2026-11-11T00:00:00.000Z" :status "completed"}
+                       {:id "vl2" :title "Vlog" :due "2026-11-18T00:00:00.000Z" :status "completed"}
+                       {:id "vl3" :title "Vlog" :due "2026-11-25T00:00:00.000Z" :status "completed"}]
+          stale-vlog [{:id "ov1" :title "Old Vlog" :due "2026-09-02T00:00:00.000Z" :status "completed"}
+                      {:id "ov2" :title "Old Vlog" :due "2026-09-09T00:00:00.000Z" :status "completed"}
+                      {:id "ov3" :title "Old Vlog" :due "2026-09-16T00:00:00.000Z" :status "completed"}]
+          default-res (model/convert-google-tasks (concat recent-vlog stale-vlog)
+                                                  {:today "2026-12-08"
+                                                   :list-name "Reminders"
+                                                   :include-completed? false
+                                                   :include-stale-recurring? false})
+          with-stale-res (model/convert-google-tasks (concat recent-vlog stale-vlog)
+                                                     {:today "2026-12-08"
+                                                      :list-name "Reminders"
+                                                      :include-completed? false
+                                                      :include-stale-recurring? true})
+          vlog (first default-res)
+          takeout {:kind "tasks#taskLists"
+                   :items [{:kind "tasks#tasks" :title "Reminders" :items recent-vlog}
+                           {:kind "tasks#tasks" :title "My Tasks" :items [{:id "mt1" :title "Call mom" :due "2026-12-09T00:00:00.000Z" :status "needsAction"}]}]}
+          from-takeout (model/convert-google-takeout-tasks takeout {:today "2026-12-08" :include-completed? false})]
+      (is (= 1 (count default-res)))
+      (is (= "Vlog" (:text vlog)))
+      (is (= "weekly" (:recurrence vlog)))
+      ;; Today is Tue 2026-12-08 -> advanced to next Wednesday 2026-12-09!
+      (is (= "2026-12-09" (:date vlog)))
+      (is (true? (:gtask-recovered-series? vlog)))
+      ;; Stale/stopped series only included when opted in
+      (is (= 2 (count with-stale-res)))
+      (is (= #{"Vlog" "Old Vlog"} (set (map :text with-stale-res))))
+      (is (= 2 (count from-takeout)))
+      (is (= #{"reminders" "my tasks"} (set (mapcat :tags from-takeout)))))
+
+    ;; Real Google Takeout Tasks.json schema: scheduled_time, recurrences[], task_recurrence_id, PAST_HIDDEN, stopped, end_condition
+    (let [takeout-real
+          {:kind "tasks#taskLists"
+           :items
+           [{:kind "tasks#tasks"
+             :id "list-rem"
+             :title "Reminders"
+             :recurrences
+             [{:id "rec-mail"
+               :title "Check mail"
+               :schedule {:first_instance_date "2025-05-03T00:00:00Z"
+                          :interval {:interval_multiplier 1
+                                     :weekly {:day_of_week ["SATURDAY"]}}}}
+              {:id "rec-game"
+               :title "Work on game"
+               :schedule {:first_instance_date "2026-08-29T00:00:00Z"
+                          :interval {:interval_multiplier 1
+                                     :weekly {:day_of_week ["TUESDAY" "THURSDAY" "SATURDAY"]}}}}
+              {:id "rec-recycle"
+               :title "Recycle"
+               :schedule {:first_instance_date "2021-09-19T00:00:00Z"
+                          :interval {:interval_multiplier 2
+                                     :weekly {:day_of_week ["SUNDAY"]}}}}
+              {:id "rec-backups"
+               :title "Backups!"
+               :schedule {:first_instance_date "2023-08-05T00:00:00Z"
+                          :interval {:interval_multiplier 2
+                                     :monthly {:monthly_day_of_week {:week_number 1 :day_of_week "SATURDAY"}}}}}
+              {:id "rec-stopped"
+               :title "Old doctor appt"
+               :stopped true
+               :schedule {:first_instance_date "2022-03-11T00:00:00Z"
+                          :interval {:interval_multiplier 1 :yearly {}}}}
+              {:id "rec-ended"
+               :title "Ended task"
+               :schedule {:first_instance_date "2023-08-06T00:00:00Z"
+                          :end_condition {:date_boundary "2026-10-31T00:00:00Z"}
+                          :interval {:interval_multiplier 1 :weekly {:day_of_week ["SUNDAY"]}}}}]
+             :items
+             [{:id "cm-old-hidden" :title "Check mail" :status "needsAction" :visibility "PAST_HIDDEN"
+               :task_recurrence_id "rec-mail" :scheduled_time [{:current true :start "2022-07-25T05:00:00Z"}]}
+              {:id "cm-recent" :title "Check mail" :status "completed"
+               :task_recurrence_id "rec-mail" :scheduled_time [{:current true :start "2026-12-05T08:00:00Z"}]}
+              {:id "gm-1" :title "Work on game" :status "completed"
+               :task_recurrence_id "rec-game" :scheduled_time [{:current true :start "2026-12-08T08:00:00Z"}]}
+              {:id "rc-1" :title "Recycle" :status "completed"
+               :task_recurrence_id "rec-recycle" :scheduled_time [{:current true :start "2026-12-06T08:00:00Z"}]}
+              {:id "bk-1" :title "Backups!" :status "completed"
+               :task_recurrence_id "rec-backups" :scheduled_time [{:current true :start "2026-12-05T08:00:00Z"}]}
+              {:id "doc-1" :title "Old doctor appt" :status "needsAction"
+               :task_recurrence_id "rec-stopped" :scheduled_time [{:current true :start "2027-01-01T08:00:00Z"}]}
+              {:id "end-1" :title "Ended task" :status "completed"
+               :task_recurrence_id "rec-ended" :scheduled_time [{:current true :start "2026-10-18T08:00:00Z"}]}
+              {:id "nonrec-1" :title "Create Netrunner decklist" :status "needsAction"
+               :scheduled_time [{:current true :start "2026-12-10T08:00:00Z"}]}
+              {:id "nonrec-hidden" :title "Ancient hidden task" :status "needsAction" :visibility "PAST_HIDDEN"
+               :scheduled_time [{:current true :start "2022-04-01T08:00:00Z"}]}]}]}
+          res (model/convert-google-takeout-tasks takeout-real {:today "2026-12-08"
+                                                                :include-completed? false
+                                                                :include-stale-recurring? false})
+          by-text (into {} (map (juxt :text identity) res))]
+      (is (= #{"Check mail" "Work on game" "Recycle" "Backups!" "Create Netrunner decklist"} (set (keys by-text))))
+      ;; Check mail -> Saturday 2026-12-12, weekly!
+      (is (= "2026-12-12" (:date (get by-text "Check mail"))))
+      (is (= "weekly" (:recurrence (get by-text "Check mail"))))
+      ;; Recycle -> every 2 weeks on Sun, next is Sun 2026-12-20 (NOT Dec 13!)
+      (is (= "2026-12-20" (:date (get by-text "Recycle"))))
+      (is (= "every:2w:sun" (:recurrence (get by-text "Recycle"))))
+      ;; Backups! -> every 2 months on 1st Sat, next is Sat 2027-02-06!
+      (is (= "2027-02-06" (:date (get by-text "Backups!"))))
+      (is (= "every:2m:1sat" (:recurrence (get by-text "Backups!"))))
+      ;; Work on game -> Tue 2026-12-08 (completed today), repeating Tue/Thu/Sat!
+      (is (= "2026-12-08" (:date (get by-text "Work on game"))))
+      (is (= "days:tue,thu,sat" (:recurrence (get by-text "Work on game"))))
+      ;; Non-recurring task preserves scheduled_time date (Dec 10, NOT today Dec 8!)
+      (is (= "2026-12-10" (:date (get by-text "Create Netrunner decklist"))))
+      (is (= "" (:recurrence (get by-text "Create Netrunner decklist"))))))
+
+  (testing "Google Calendar import converts timed, all-day, and RRULE recurring events"
+    (let [cal-events [{:id "ev-timed"
+                       :summary "Team Sync"
+                       :location "Room 4B"
+                       :start {:dateTime "2025-01-06T09:30:00-08:00"}
+                       :recurrence ["RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR"]}
+                      {:id "ev-allday"
+                       :summary "Company Holiday"
+                       :start {:date "2026-12-25"}}
+                      {:id "ev-ended"
+                       :summary "Old Class"
+                       :start {:dateTime "2025-01-07T14:00:00-08:00"}
+                       :recurrence ["RRULE:FREQ=WEEKLY;UNTIL=20250601T000000Z"]}
+                      {:id "ev-cancelled"
+                       :status "cancelled"
+                       :summary "Canceled"
+                       :start {:date "2026-12-10"}}
+                      {:id "ev-override"
+                       :recurringEventId "ev-timed"
+                       :summary "Team Sync"
+                       :start {:dateTime "2026-12-09T10:00:00-08:00"}}]
+          converted (model/convert-google-calendar-events cal-events {:today "2026-12-08"
+                                                                      :calendar-name "Work"
+                                                                      :range-min-date "2026-12-08"})
+          merged (model/merge-imported-tasks [] converted)
+          sync-ev (model/find-entry (:entries merged) "gcal-ev-timed")
+          holiday-ev (model/find-entry (:entries merged) "gcal-ev-allday")]
+      (is (= 2 (:imported-count merged)))
+      (is (= 1 (:recurring-count merged)))
+      (is (= :event (:type sync-ev)))
+      (is (= "Team Sync — Room 4B" (:text sync-ev)))
+      (is (= "09:30" (:time sync-ev)))
+      (is (= "days:mon,wed,fri" (:recurrence sync-ev)))
+      ;; Advanced from 2025-01-06 to first matching Mon/Wed/Fri >= 2026-12-08 (Tue -> Wed 2026-12-09)
+      (is (= "2026-12-09" (:date sync-ev)))
+      (is (= ["work"] (:tags sync-ev)))
+      (is (= "" (:time holiday-ev)))
+      (is (= "2026-12-25" (:date holiday-ev)))
+      (is (nil? (model/find-entry (:entries merged) "gcal-ev-ended")))
+      (is (nil? (model/find-entry (:entries merged) "gcal-ev-cancelled")))
+      (is (nil? (model/find-entry (:entries merged) "gcal-ev-override"))))))
 
 (deftest hide-completed-and-feed-layout-test
   (let [entries [(model/make-entry {:id "old" :type :event :date "2025-05-10" :time "09:00" :text "Past trip"})
@@ -206,4 +389,24 @@
         (is (= "May 2025" (:month-header (first days))))
         (is (pos? (:gap-days (second days))))
         (is (= "December 2026" (:month-header today-day)))
-        (is (= ["t-open"] (mapv :id (:tasks today-day))))))))
+        (is (= ["t-open"] (mapv :id (:tasks today-day)))))))
+
+  (testing "overdue-tasks-from-days collects uncompleted past tasks while keeping them on their past days"
+    (let [entries [(model/make-entry {:id "p-open" :type :task :date "2026-11-29" :text "Past open task" :completed false})
+                   (model/make-entry {:id "p-done" :type :task :date "2026-11-30" :text "Past done task" :completed true})
+                   (model/make-entry {:id "p-rec" :type :task :date "2026-11-30" :recurrence "daily"
+                                      :completed-dates #{} :text "Daily vitamins"})
+                   (model/make-entry {:id "t-open" :type :task :date "2026-12-01" :text "Today task" :completed false})
+                   (model/make-entry {:id "p-ev" :type :event :date "2026-11-29" :text "Past event"})]
+          days (model/build-feed-days entries {:today "2026-12-01"
+                                               :window-before 2
+                                               :window-after 1
+                                               :hide-completed? false})
+          overdue (model/overdue-tasks-from-days days {:animating-completed #{}})
+          nov29-day (first (filter #(= "2026-11-29" (:date %)) days))]
+      ;; Still appears on its original past day
+      (is (= ["p-open"] (mapv :id (:tasks nov29-day))))
+      ;; Only uncompleted past tasks appear in overdue (p-open on 11-29 and p-rec on 11-30)
+      (is (= ["p-open" "p-rec"] (mapv :id overdue)))
+      (is (= ["2026-11-29" "2026-11-30"] (mapv :overdue-source-date overdue)))
+      (is (every? #(clojure.string/starts-with? (:occurrence-key %) "overdue::") overdue)))))

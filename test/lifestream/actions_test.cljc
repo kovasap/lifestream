@@ -16,6 +16,7 @@
   (let [s0 (base-state)
         {:keys [state]} (actions/plan-action s0 [:entry/select "ev1"])]
     (is (= "ev1" (:editing-id state)))
+    (is (false? (:editing-pinned? state)))
 
     (testing "updating text marks dirty and schedules debounced sync"
       (let [{s2 :state eff2 :effects} (actions/plan-action state [:entry/update-field "ev1" :text "Daily standup"])]
@@ -28,6 +29,40 @@
             (is (nil? (:editing-id s3)))
             (is (false? (:dirty? s3)))
             (is (= [[:effect/sync-entries {:immediate? true}]] eff3))))))))
+
+(deftest hover-to-edit-and-pin-behavior-test
+  (let [s0 (base-state)
+        {s1 :state} (actions/plan-action s0 [:entry/hover-enter "ev1" "ev1"])]
+    (is (= "ev1" (:editing-id s1)))
+    (is (false? (:editing-pinned? s1)))
+
+    (testing "moving pointer off an entry onto another part of the page keeps it active"
+      (let [{s2 :state} (actions/plan-action s1 [:entry/hover-leave "ev1"])]
+        (is (= "ev1" (:editing-id s2)))))
+
+    (testing "hovering another entry un-hovers the first and flushes dirty changes"
+      (let [{s-dirty :state} (actions/plan-action s1 [:entry/update-field "ev1" :text "Updated"])
+            {s-next :state eff-next :effects} (actions/plan-action s-dirty [:entry/hover-enter "tk1" "tk1"])]
+        (is (= "tk1" (:editing-id s-next)))
+        (is (false? (:dirty? s-next)))
+        (is (= [[:effect/sync-entries {:immediate? true}]] eff-next))))
+
+    (testing "temporary pin while native date/tag input is focused blocks hover-stealing until unpinned"
+      (let [{s-pin :state} (actions/plan-action s1 [:entry/pin-editor])
+            {s-after-other-hover :state} (actions/plan-action s-pin [:entry/hover-enter "tk1" "tk1"])
+            {s-unpinned :state} (actions/plan-action s-pin [:entry/unpin-editor])
+            {s-switched :state} (actions/plan-action s-unpinned [:entry/hover-enter "tk1" "tk1"])]
+        (is (= "ev1" (:editing-id s-after-other-hover)))
+        (is (= "tk1" (:editing-id s-switched)))))
+
+    (testing "dragging keeps card mounted until drop or drag-end"
+      (let [{s-drag :state} (actions/plan-action s1 [:entry/drag-start "ev1"])
+            {s-leave-during-drag :state} (actions/plan-action s-drag [:entry/hover-leave "ev1"])
+            {s-end :state} (actions/plan-action s-drag [:entry/drag-end])]
+        (is (= "ev1" (:dragging-id s-drag)))
+        (is (= "ev1" (:editing-id s-leave-during-drag)))
+        (is (nil? (:dragging-id s-end)))
+        (is (nil? (:editing-id s-end)))))))
 
 (deftest task-toggle-and-hide-completed-test
   (let [s0 (base-state)
@@ -143,13 +178,70 @@
       (is (= :google (:storage-mode s1)))
       (is (some #(= :effect/load-or-create-sheet (first %)) eff1))))
 
-  (testing "Google Tasks lists-loaded defaults to Reminders list"
+  (testing "Google Tasks lists-loaded defaults to Reminders list and preview allows setting repeat"
     (let [s0 (base-state)
           {s1 :state} (actions/plan-action s0 [:gtasks/lists-loaded
                                                {:lists [{:id "l1" :title "My Tasks"}
                                                         {:id "l2" :title "Reminders"}]
-                                                :tasks-token "ttok"}])]
-      (is (= "l2" (get-in s1 [:tasks-import :selected-list-id]))))))
+                                                :tasks-token "ttok"}])
+          {s2 :state} (actions/plan-action s1 [:gtasks/import-completed
+                                               {:tasks [{:id "g1" :title "Water plants" :due "2026-12-03T00:00:00.000Z" :status "needsAction"}]
+                                                :list-name "Reminders"
+                                                :include-completed? false}])
+          {s3 :state} (actions/plan-action s2 [:gtasks/set-preview-recurrence "gtask-g1" "weekly"])
+          {s4 :state eff4 :effects} (actions/plan-action s3 [:gtasks/confirm-import])
+          imported (model/find-entry (:entries s4) "gtask-g1")]
+      (is (= "l2" (get-in s1 [:tasks-import :selected-list-id])))
+      (is (= :preview (get-in s2 [:tasks-import :status])))
+      (is (= "weekly" (:recurrence (first (get-in s3 [:tasks-import :preview-items])))))
+      (is (nil? (:tasks-import s4)))
+      (is (= "weekly" (:recurrence imported)))
+      (is (some #(= [:effect/sync-entries {:immediate? true}] %) eff4))))
+
+  (testing "Google Takeout Tasks.json lets user pick specific lists before previewing"
+    (let [s0 (assoc (base-state) :tasks-import {:status :ready :lists [] :include-completed? false})
+          takeout {:kind "tasks#taskLists"
+                   :items [{:id "l-rem" :title "Reminders"
+                            :items [{:id "t1" :title "Vlog" :due "2026-12-09T00:00:00.000Z" :status "needsAction"}]}
+                           {:id "l-shop" :title "Shopping"
+                            :items [{:id "t2" :title "Milk" :due "2026-12-09T00:00:00.000Z" :status "needsAction"}]}]}
+          {s1 :state} (actions/plan-action s0 [:gtasks/takeout-parsed {:takeout takeout :file-name "Tasks.json"}])
+          {s2 :state} (actions/plan-action s1 [:gtasks/preview-takeout-selected])
+          {s3 :state} (actions/plan-action s2 [:gtasks/back-to-lists])
+          {s4 :state} (actions/plan-action s3 [:gtasks/toggle-takeout-list "l-shop"])
+          {s5 :state} (actions/plan-action s4 [:gtasks/preview-takeout-selected])]
+      (is (= :takeout-lists (get-in s1 [:tasks-import :status])))
+      ;; Defaults to Reminders only
+      (is (= #{"l-rem"} (get-in s1 [:tasks-import :takeout-selected-ids])))
+      (is (= :preview (get-in s2 [:tasks-import :status])))
+      (is (= ["Vlog"] (mapv #(get-in % [:entry :text]) (get-in s2 [:tasks-import :preview-items]))))
+      ;; Back returns to takeout list picker; selecting Shopping includes both lists
+      (is (= :takeout-lists (get-in s3 [:tasks-import :status])))
+      (is (= #{"Vlog" "Milk"} (set (map #(get-in % [:entry :text]) (get-in s5 [:tasks-import :preview-items])))))))
+
+  (testing "Google Calendar import selects primary calendar, previews RRULEs, and imports events"
+    (let [s0 (base-state)
+          {s1 :state} (actions/plan-action s0 [:gcal/calendars-loaded
+                                               {:calendars [{:id "work@group" :summary "Work" :primary? false}
+                                                            {:id "me@gmail.com" :summary "me@gmail.com" :primary? true}]
+                                                :calendar-token "ctok"}])
+          {s2 :state} (actions/plan-action s1 [:gcal/events-loaded
+                                               {:events [{:id "c1"
+                                                          :summary "Piano Lesson"
+                                                          :start {:dateTime "2026-12-03T16:00:00-08:00"}
+                                                          :recurrence ["RRULE:FREQ=WEEKLY"]}]
+                                                :calendar-name "me@gmail.com"
+                                                :range-min-date "2026-12-01"}])
+          {s3 :state eff3 :effects} (actions/plan-action s2 [:gcal/confirm-import])
+          imported (model/find-entry (:entries s3) "gcal-c1")]
+      (is (= "me@gmail.com" (get-in s1 [:calendar-import :selected-calendar-id])))
+      (is (= :preview (get-in s2 [:calendar-import :status])))
+      (is (nil? (:calendar-import s3)))
+      (is (= :event (:type imported)))
+      (is (= "16:00" (:time imported)))
+      (is (= "weekly" (:recurrence imported)))
+      (is (= ["calendar"] (:tags imported)))
+      (is (some #(= [:effect/sync-entries {:immediate? true}] %) eff3)))))
 
 (deftest google-auth-and-sheet-load-flow-test
   (let [s0 (actions/initial-state {:today "2026-12-01"})

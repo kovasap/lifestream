@@ -72,4 +72,41 @@
     (is (true? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-01")))
     (is (false? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-02")))
     (is (true? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-03")))
-    (is (true? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-07")))))
+    (is (true? (dates/recurrence-matches? "2026-12-01" "days:mon,tue,thu" "2026-12-07"))))
+
+  (testing "custom every:N rules (every N weeks on specific days, every N months on day or Nth weekday)"
+    ;; Every 2 weeks on Sunday (Recycle: started 2021-09-19 Sun)
+    (is (= "every:2w:sun" (dates/normalize-recurrence "every:2w:sun")))
+    (is (= "Every 2 wks (Sun)" (dates/format-recurrence-label "every:2w:sun")))
+    (is (true? (dates/recurrence-matches? "2021-09-19" "every:2w:sun" "2026-12-06")))
+    (is (false? (dates/recurrence-matches? "2021-09-19" "every:2w:sun" "2026-12-13")))
+    (is (true? (dates/recurrence-matches? "2021-09-19" "every:2w:sun" "2026-12-20")))
+    (is (= "2026-12-20" (dates/next-matching-recurrence-date "2021-09-19" "every:2w:sun" "2026-12-08")))
+
+    ;; Every 10 weeks on Sunday (Tenant Utilities: started 2022-03-06 Sun)
+    (is (true? (dates/recurrence-matches? "2022-03-06" "every:10w:sun" "2026-12-20")))
+    (is (= "2026-12-20" (dates/next-matching-recurrence-date "2022-03-06" "every:10w:sun" "2026-12-08")))
+
+    ;; Every 2 weeks on multiple weekdays (Mon & Thu)
+    (is (true? (dates/recurrence-matches? "2026-12-07" "every:2w:mon,thu" "2026-12-10")))
+    (is (false? (dates/recurrence-matches? "2026-12-07" "every:2w:mon,thu" "2026-12-14")))
+    (is (true? (dates/recurrence-matches? "2026-12-07" "every:2w:mon,thu" "2026-12-21")))
+    (is (true? (dates/recurrence-matches? "2026-12-07" "every:2w:mon,thu" "2026-12-24")))
+
+    ;; Every 2 months on 1st Saturday (Backups!: started 2023-08-05)
+    (is (= "Every 2 mos (1st Sat)" (dates/format-recurrence-label "every:2m:1sat")))
+    (is (true? (dates/recurrence-matches? "2023-08-05" "every:2m:1sat" "2026-12-05")))
+    (is (false? (dates/recurrence-matches? "2023-08-05" "every:2m:1sat" "2027-01-02")))
+    (is (true? (dates/recurrence-matches? "2023-08-05" "every:2m:1sat" "2027-02-06")))
+    (is (= "2027-02-06" (dates/next-matching-recurrence-date "2023-08-05" "every:2m:1sat" "2026-12-08")))
+
+    ;; Every 3 months on day 4 (Change air filter: started 2022-01-04)
+    (is (= "Every 3 mos (day 4)" (dates/format-recurrence-label "every:3m:4")))
+    (is (false? (dates/recurrence-matches? "2022-01-04" "every:3m:4" "2026-12-04")))
+    (is (true? (dates/recurrence-matches? "2022-01-04" "every:3m:4" "2027-01-04")))
+    (is (= "2027-01-04" (dates/next-matching-recurrence-date "2022-01-04" "every:3m:4" "2026-12-08")))
+
+    ;; Monthly on last Friday (every:1m:-1fri)
+    (is (= "Monthly (last Fri)" (dates/format-recurrence-label "every:1m:-1fri")))
+    (is (true? (dates/recurrence-matches? "2026-11-27" "every:1m:-1fri" "2026-12-25")))
+    (is (false? (dates/recurrence-matches? "2026-11-27" "every:1m:-1fri" "2026-12-18")))))
