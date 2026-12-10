@@ -3,17 +3,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-# Build production ClojureScript bundle
-npx shadow-cljs release app
-
 # Assemble static release directory for kovasap/website Hugo staticDir
-# (Serves at both /lifestream.html and /lifestream/ without overwriting root /index.html)
+# (Serves at both /lifestream.html and /lifestream/ without overwriting root /index.html
+#  and without clobbering public/js/ while `shadow-cljs watch app` is running.)
 rm -rf release
 mkdir -p release/lifestream/js release/lifestream/css
 
+# Build production ClojureScript bundle directly into release/lifestream/js
+npx shadow-cljs release app --config-merge '{:output-dir "release/lifestream/js"}'
+rm -f release/lifestream/js/manifest.edn
+
 cp -r public/css/* release/lifestream/css/
 cp public/config.js release/lifestream/config.js
-cp public/js/main.js release/lifestream/js/main.js
 cp public/index.html release/lifestream/index.html
 
 # Create top-level release/lifestream.html with /lifestream/ asset paths (matching reddit-tree)

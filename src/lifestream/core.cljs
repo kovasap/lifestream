@@ -127,16 +127,19 @@
                       :tag-mru tag-mru
                       :tag-colors tag-colors})))
     (r/set-dispatch! dispatch!)
-    (add-watch state ::render
-               (fn [_ _ old-state new-state]
-                 (when (not= old-state new-state)
-                   (render!))))
-    (install-global-listeners!)
-    (if android?
-      (do
-        (android/install-js-receiver! dispatch!)
-        (android/request-initial-state!))
-      (when fresh-boot?
-        (when-let [saved-session (storage/load-session)]
-          (dispatch! [[:auth/restore-session saved-session]]))))
-    (render!)))
+    (let [rendered? (atom false)]
+      (add-watch state ::render
+                 (fn [_ _ old-state new-state]
+                   (when (not= old-state new-state)
+                     (reset! rendered? true)
+                     (render!))))
+      (install-global-listeners!)
+      (if android?
+        (do
+          (android/install-js-receiver! dispatch!)
+          (android/request-initial-state!))
+        (when fresh-boot?
+          (when-let [saved-session (storage/load-session)]
+            (dispatch! [[:auth/restore-session saved-session]]))))
+      (when-not @rendered?
+        (render!)))))

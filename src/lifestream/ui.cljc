@@ -1511,19 +1511,22 @@
 
 (defn schedule-view [state]
   (let [mru-tags (model/sorted-tags-by-mru (:entries state) (:tag-mru state))
-        days (model/build-feed-days
-              (:entries state)
-              {:today (:today state)
-               :window-before (:window-before state)
-               :window-after (:window-after state)
-               :hide-completed? (:hide-completed? state)
-               :editing-id (:editing-id state)
-               :editing-occ-key (:editing-occ-key state)
-               :active-tags (:active-tags state)
-               :animating-completed (:animating-completed state)
-               :composer-date (when (= :inline (get-in state [:composer :mode]))
-                                (get-in state [:composer :date]))})
-        overdue-tasks (model/overdue-tasks-from-days days {:animating-completed (:animating-completed state)})
+        feed-opts {:today (:today state)
+                   :window-before (:window-before state)
+                   :window-after (:window-after state)
+                   :hide-completed? (:hide-completed? state)
+                   :editing-id (:editing-id state)
+                   :editing-occ-key (:editing-occ-key state)
+                   :active-tags (:active-tags state)
+                   :animating-completed (:animating-completed state)
+                   :composer-date (when (= :inline (get-in state [:composer :mode]))
+                                    (get-in state [:composer :date]))}
+        days (model/build-feed-days (:entries state) feed-opts)
+        {:keys [earlier-count later-count]} (model/feed-edge-counts (:entries state) feed-opts)
+        overdue-tasks (model/overdue-tasks (:entries state)
+                                           {:today (:today state)
+                                            :active-tags (:active-tags state)
+                                            :animating-completed (:animating-completed state)})
         past-days (filter :past? days)
         from-today-days (remove :past? days)]
     [:div.app-shell
@@ -1536,7 +1539,9 @@
        [:button.btn.btn-subtle
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/load-earlier-days]]}}
-        "↑ Load earlier days"]]
+        (if (pos? earlier-count)
+          (str "↑ Load earlier days (" earlier-count " earlier)")
+          "↑ Load earlier days")]]
 
       [:div.schedule-feed
        (for [day past-days]
@@ -1550,7 +1555,9 @@
        [:button.btn.btn-subtle
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/load-later-days]]}}
-        "↓ Load later days"]]]
+        (if (pos? later-count)
+          (str "↓ Load later days (" later-count " later)")
+          "↓ Load later days")]]]
 
      (modal-composer (:composer state) mru-tags (:tag-colors state) (:open-dropdown state))
      (gtasks-import-modal (:tasks-import state))

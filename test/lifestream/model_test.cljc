@@ -375,26 +375,27 @@
       (is (= 3 (count (model/visible-entries entries {:hide-completed? true}))))
       (is (= 4 (count (model/visible-entries entries {:hide-completed? true :editing-id "t-done"})))))
 
-    (testing "build-feed-days includes window around today PLUS distant past/future entries across all time"
-      (let [days (model/build-feed-days entries {:today "2026-12-01"
-                                                 :window-before 2
-                                                 :window-after 2
-                                                 :hide-completed? true})
+    (testing "build-feed-days bounds rendered days to the window around today and reports earlier/later edge counts"
+      (let [opts {:today "2026-12-01"
+                  :window-before 2
+                  :window-after 2
+                  :hide-completed? true}
+            days (model/build-feed-days entries opts)
+            edge (model/feed-edge-counts entries opts)
             dates (mapv :date days)
             today-day (first (filter :today? days))]
-        (is (= ["2025-05-10"
-                "2026-11-29" "2026-11-30" "2026-12-01" "2026-12-02" "2026-12-03"
-                "2027-06-15"]
+        (is (= ["2026-11-29" "2026-11-30" "2026-12-01" "2026-12-02" "2026-12-03"]
                dates))
-        (is (= "May 2025" (:month-header (first days))))
-        (is (pos? (:gap-days (second days))))
+        (is (= {:earlier-count 1 :later-count 1} edge))
+        (is (= "November 2026" (:month-header (first days))))
         (is (= "December 2026" (:month-header today-day)))
         (is (= ["t-open"] (mapv :id (:tasks today-day)))))))
 
-  (testing "overdue-tasks-from-days collects uncompleted past tasks while keeping them on their past days"
-    (let [entries [(model/make-entry {:id "p-open" :type :task :date "2026-11-29" :text "Past open task" :completed false})
+  (testing "overdue-tasks collects all past uncompleted one-off tasks plus recent recurring occurrences without exploding"
+    (let [entries [(model/make-entry {:id "p-ancient" :type :task :date "2025-05-10" :text "Ancient open task" :completed false})
+                   (model/make-entry {:id "p-open" :type :task :date "2026-11-29" :text "Past open task" :completed false})
                    (model/make-entry {:id "p-done" :type :task :date "2026-11-30" :text "Past done task" :completed true})
-                   (model/make-entry {:id "p-rec" :type :task :date "2026-11-30" :recurrence "daily"
+                   (model/make-entry {:id "p-rec" :type :task :date "2025-01-01" :recurrence "daily"
                                       :completed-dates #{} :text "Daily vitamins"})
                    (model/make-entry {:id "t-open" :type :task :date "2026-12-01" :text "Today task" :completed false})
                    (model/make-entry {:id "p-ev" :type :event :date "2026-11-29" :text "Past event"})]
@@ -402,11 +403,13 @@
                                                :window-before 2
                                                :window-after 1
                                                :hide-completed? false})
-          overdue (model/overdue-tasks-from-days days {:animating-completed #{}})
-          nov29-day (first (filter #(= "2026-11-29" (:date %)) days))]
-      ;; Still appears on its original past day
-      (is (= ["p-open"] (mapv :id (:tasks nov29-day))))
-      ;; Only uncompleted past tasks appear in overdue (p-open on 11-29 and p-rec on 11-30)
-      (is (= ["p-open" "p-rec"] (mapv :id overdue)))
-      (is (= ["2026-11-29" "2026-11-30"] (mapv :overdue-source-date overdue)))
+          overdue (model/overdue-tasks entries {:today "2026-12-01" :animating-completed #{}})
+          nov29-day (first (filter #(= "2026-11-29" (:date %)) days))
+          rec-overdue (filter #(= "p-rec" (:id %)) overdue)]
+      ;; Still appears on its original past day inside the window
+      (is (= #{"p-open" "p-rec"} (set (map :id (:tasks nov29-day)))))
+      ;; Non-recurring overdue tasks include BOTH recent and ancient uncompleted tasks
+      (is (= ["p-ancient" "p-open"] (mapv :id (remove #(= "p-rec" (:id %)) overdue))))
+      ;; Recurring overdue occurrences are capped to 14 days (not 700 days back to 2025!)
+      (is (= 14 (count rec-overdue)))
       (is (every? #(clojure.string/starts-with? (:occurrence-key %) "overdue::") overdue)))))

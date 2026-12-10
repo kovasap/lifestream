@@ -530,10 +530,9 @@
           (assoc e :completed (not (:completed e)) :updated-at now)))))))
 
 (defn build-feed-days
-  "Builds the ordered chronological list of day models for the vertical schedule feed.
-   Always includes [today - window-before .. today + window-after], plus any date across
-   all time that has at least one visible entry (or an active inline composer).
-   Expands recurring tasks and events onto every matching day in the feed."
+  "Builds the ordered chronological list of day models for the vertical schedule feed
+   within [today - window-before .. today + window-after] (plus `composer-date` if active
+   outside that window). Expands recurring tasks and events onto matching days in the window."
   [entries {:keys [today window-before window-after hide-completed? editing-id editing-occ-key
                    composer-date active-tags animating-completed]}]
   (let [wb (or window-before 14)
@@ -549,8 +548,7 @@
                                                     :active-tags nil
                                                     :animating-completed animating-completed})
         by-date (group-by :date vis-non-rec)
-        all-dates (-> (into (set window-dates) (keys by-date))
-                      (into (map :date recurring))
+        all-dates (-> (set window-dates)
                       (cond-> (dates/valid-date? composer-date) (conj composer-date))
                       sort
                       vec)]
@@ -608,6 +606,29 @@
       [[] nil nil]
       all-dates))))
 
+(defn feed-edge-counts
+  "Returns {:earlier-count n :later-count m} counting visible non-recurring entries strictly
+   outside [today - window-before .. today + window-after]."
+  [entries {:keys [today window-before window-after hide-completed? editing-id active-tags animating-completed]}]
+  (let [wb (or window-before 14)
+        wa (or window-after 14)
+        start-date (dates/add-days today (- wb))
+        end-date (dates/add-days today wa)
+        vis (visible-entries (remove recurring-entry? entries)
+                             {:hide-completed? hide-completed?
+                              :editing-id editing-id
+                              :active-tags active-tags
+                              :animating-completed animating-completed})]
+    (reduce
+     (fn [acc e]
+       (let [d (:date e)]
+         (cond
+           (neg? (compare d start-date)) (update acc :earlier-count inc)
+           (pos? (compare d end-date)) (update acc :later-count inc)
+           :else acc)))
+     {:earlier-count 0 :later-count 0}
+     vis)))
+
 (defn overdue-tasks-from-days
   "Collects all uncompleted task occurrences from days strictly prior to today (preserving
    chronological order) with distinct `overdue::` occurrence keys so they can be shown in
@@ -627,6 +648,58 @@
                         :overdue-source-date (:display-date t)
                         :orig-occurrence-key orig-occ
                         :occurrence-key (str "overdue::" orig-occ)))))))
+
+(def ^:private recurring-overdue-lookback-days 14)
+
+(defn overdue-tasks
+  "Collects uncompleted tasks strictly prior to `today`:
+   - ALL uncompleted non-recurring tasks from any past date (even before the visible window).
+   - Uncompleted recurring task occurrences within the past 14 days (capped so multi-year
+     recurring series never flood the overdue section or DOM)."
+  [entries {:keys [today active-tags animating-completed]}]
+  (let [tag-filtered (filter #(and (= :task (:type %))
+                                   (matches-tag-filter? % active-tags))
+                             entries)
+        non-rec-overdue
+        (->> tag-filtered
+             (remove recurring-entry?)
+             (filter (fn [t]
+                       (and (neg? (compare (:date t) today))
+                            (or (not (:completed t))
+                                (contains? animating-completed (:id t))))))
+             (map (fn [t]
+                    (let [orig-occ (:id t)]
+                      (assoc t
+                             :display-date (:date t)
+                             :display-completed? (boolean (:completed t))
+                             :virtual-occurrence? false
+                             :overdue? true
+                             :overdue-source-date (:date t)
+                             :orig-occurrence-key orig-occ
+                             :occurrence-key (str "overdue::" orig-occ))))))
+        rec-tasks (vec (filter recurring-entry? tag-filtered))
+        rec-dates (if (seq rec-tasks)
+                    (dates/date-range (dates/add-days today (- recurring-overdue-lookback-days))
+                                      (dates/add-days today -1))
+                    [])
+        rec-overdue
+        (for [d rec-dates
+              t rec-tasks
+              :when (dates/recurrence-matches? (:date t) (:recurrence t) d)
+              :let [orig-occ (occurrence-key t d)
+                    done? (completed-on-date? t d)]
+              :when (or (not done?) (contains? animating-completed orig-occ))]
+          (assoc t
+                 :display-date d
+                 :display-completed? done?
+                 :virtual-occurrence? (not= d (:date t))
+                 :overdue? true
+                 :overdue-source-date d
+                 :orig-occurrence-key orig-occ
+                 :occurrence-key (str "overdue::" orig-occ)))]
+    (->> (concat non-rec-overdue rec-overdue)
+         (sort-by (fn [t] (into [(:display-date t)] (day-item-sort-key t))))
+         vec)))
 
 ;; --- Google Tasks Import (with Recurrence Detection) ---
 
@@ -1195,60 +1268,61 @@
    existing entries when recurrence or completed-dates are added or explicitly updated.
    Returns {:entries updated-entries :imported-count n :updated-count u :skipped-count m :recurring-count r}."
   [existing-entries imported-entries]
-  (reduce
-   (fn [{:keys [entries imported-count updated-count skipped-count recurring-count]} candidate]
-     (if-let [prev (find-matching-imported-entry entries candidate)]
-       (let [prev-rec (or (:recurrence prev) "")
-             cand-rec (dates/normalize-recurrence (:recurrence candidate))
-             new-rec (cond
-                       (:force-recurrence? candidate) cand-rec
-                       (str/blank? prev-rec) cand-rec
-                       :else prev-rec)
-             merged-dates (if (str/blank? new-rec)
-                            #{}
-                            (into (or (:completed-dates prev) #{}) (:completed-dates candidate)))
-             updated? (or (not= merged-dates (or (:completed-dates prev) #{}))
-                          (not= new-rec prev-rec))
-             became-recurring? (and (str/blank? prev-rec) (not (str/blank? new-rec)))]
-         (if updated?
-           {:entries (sort-entries
-                      (update-entry-by-id
-                       entries (:id prev)
-                       #(assoc %
-                               :recurrence new-rec
-                               :completed (if (and (= (:type %) :task) (str/blank? new-rec))
-                                            (:completed %)
-                                            false)
-                               :completed-dates (if (= (:type %) :task) merged-dates #{}))))
-            :imported-count imported-count
-            :updated-count (inc updated-count)
-            :skipped-count skipped-count
-            :recurring-count (if became-recurring? (inc recurring-count) recurring-count)}
-           {:entries entries
-            :imported-count imported-count
-            :updated-count updated-count
-            :skipped-count (inc skipped-count)
-            :recurring-count recurring-count}))
-       (let [ord (next-order-for-day entries (:date candidate))
-             cand-rec (dates/normalize-recurrence (:recurrence candidate))
-             is-task? (= (:type candidate) :task)
-             clean (-> candidate
-                       strip-import-meta
-                       (assoc :order ord
-                              :recurrence cand-rec
-                              :completed (if (and is-task? (str/blank? cand-rec))
-                                           (boolean (:completed candidate))
-                                           false)
-                              :completed-dates (if (and is-task? (not (str/blank? cand-rec)))
-                                                 (normalize-completed-dates (:completed-dates candidate))
-                                                 #{})))]
-         {:entries (sort-entries (conj entries clean))
-          :imported-count (inc imported-count)
-          :updated-count updated-count
-          :skipped-count skipped-count
-          :recurring-count (if (recurring-entry? clean) (inc recurring-count) recurring-count)})))
-   {:entries (vec existing-entries) :imported-count 0 :updated-count 0 :skipped-count 0 :recurring-count 0}
-   imported-entries))
+  (let [res
+        (reduce
+         (fn [{:keys [entries imported-count updated-count skipped-count recurring-count]} candidate]
+           (if-let [prev (find-matching-imported-entry entries candidate)]
+             (let [prev-rec (or (:recurrence prev) "")
+                   cand-rec (dates/normalize-recurrence (:recurrence candidate))
+                   new-rec (cond
+                             (:force-recurrence? candidate) cand-rec
+                             (str/blank? prev-rec) cand-rec
+                             :else prev-rec)
+                   merged-dates (if (str/blank? new-rec)
+                                  #{}
+                                  (into (or (:completed-dates prev) #{}) (:completed-dates candidate)))
+                   updated? (or (not= merged-dates (or (:completed-dates prev) #{}))
+                                (not= new-rec prev-rec))
+                   became-recurring? (and (str/blank? prev-rec) (not (str/blank? new-rec)))]
+               (if updated?
+                 {:entries (update-entry-by-id
+                            entries (:id prev)
+                            #(assoc %
+                                    :recurrence new-rec
+                                    :completed (if (and (= (:type %) :task) (str/blank? new-rec))
+                                                 (:completed %)
+                                                 false)
+                                    :completed-dates (if (= (:type %) :task) merged-dates #{})))
+                  :imported-count imported-count
+                  :updated-count (inc updated-count)
+                  :skipped-count skipped-count
+                  :recurring-count (if became-recurring? (inc recurring-count) recurring-count)}
+                 {:entries entries
+                  :imported-count imported-count
+                  :updated-count updated-count
+                  :skipped-count (inc skipped-count)
+                  :recurring-count recurring-count}))
+             (let [ord (next-order-for-day entries (:date candidate))
+                   cand-rec (dates/normalize-recurrence (:recurrence candidate))
+                   is-task? (= (:type candidate) :task)
+                   clean (-> candidate
+                             strip-import-meta
+                             (assoc :order ord
+                                    :recurrence cand-rec
+                                    :completed (if (and is-task? (str/blank? cand-rec))
+                                                 (boolean (:completed candidate))
+                                                 false)
+                                    :completed-dates (if (and is-task? (not (str/blank? cand-rec)))
+                                                       (normalize-completed-dates (:completed-dates candidate))
+                                                       #{})))]
+               {:entries (conj entries clean)
+                :imported-count (inc imported-count)
+                :updated-count updated-count
+                :skipped-count skipped-count
+                :recurring-count (if (recurring-entry? clean) (inc recurring-count) recurring-count)})))
+         {:entries (vec existing-entries) :imported-count 0 :updated-count 0 :skipped-count 0 :recurring-count 0}
+         imported-entries)]
+    (update res :entries sort-entries)))
 
 ;; --- Google Calendar Events Import ---
 
