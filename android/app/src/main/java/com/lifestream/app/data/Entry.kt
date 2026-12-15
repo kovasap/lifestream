@@ -141,6 +141,7 @@ data class Entry(
         private val WEEKDAY_ORDER = listOf("sun", "mon", "tue", "wed", "thu", "fri", "sat")
         private val CUSTOM_REC_REGEX = Regex("^every:(\\d{1,2})([dwmy])(?::([a-z0-9,-]+))?$")
         private val NTH_WD_REGEX = Regex("^(-1|[1-5])(sun|mon|tue|wed|thu|fri|sat)$")
+        private val UNTIL_REC_REGEX = Regex("^(.*?)\\|until:([^\\s|]+)$", RegexOption.IGNORE_CASE)
         private val TIME_REGEX = Regex("^(\\d{1,2}):(\\d{2})(?::\\d{2})?$")
         private val SLASH_YMD = Regex("^(\\d{4})/(\\d{1,2})/(\\d{1,2})$")
         private val SLASH_MDY = Regex("^(\\d{1,2})/(\\d{1,2})/(\\d{4})$")
@@ -181,7 +182,18 @@ data class Entry(
 
         fun isValidDate(raw: String?): Boolean = normalizeDate(raw) != null
 
-        fun normalizeRecurrence(raw: String?): String {
+        private fun splitRecurrenceUntil(raw: String?): Pair<String, String?> {
+            if (raw.isNullOrBlank()) return Pair("", null)
+            val trimmed = raw.trim()
+            val match = UNTIL_REC_REGEX.matchEntire(trimmed)
+            return if (match != null) {
+                Pair(match.groupValues[1].trim(), normalizeDate(match.groupValues[2]))
+            } else {
+                Pair(trimmed, null)
+            }
+        }
+
+        private fun normalizeBaseRecurrence(raw: String?): String {
             val s = raw?.trim()?.lowercase(Locale.US) ?: ""
             if (s in VALID_RECURRENCES) return s
             if (s.startsWith("days:")) {
@@ -226,6 +238,13 @@ data class Entry(
                 }
             }
             return ""
+        }
+
+        fun normalizeRecurrence(raw: String?): String {
+            val (baseRaw, untilIso) = splitRecurrenceUntil(raw)
+            val base = normalizeBaseRecurrence(baseRaw)
+            if (base.isEmpty()) return ""
+            return if (untilIso != null) "$base|until:$untilIso" else base
         }
 
         fun normalizeTags(raw: List<String>?): List<String> {
@@ -287,11 +306,15 @@ data class Entry(
         }
 
         fun recurrenceMatches(startIso: String, recurrence: String, targetIso: String): Boolean {
-            val rec = normalizeRecurrence(recurrence)
+            val (rec, untilIso) = splitRecurrenceUntil(normalizeRecurrence(recurrence))
             val start = try { LocalDate.parse(startIso) } catch (_: Exception) { return false }
             val target = try { LocalDate.parse(targetIso) } catch (_: Exception) { return false }
             if (rec.isEmpty()) return start == target
             if (target.isBefore(start)) return false
+            if (untilIso != null) {
+                val until = try { LocalDate.parse(untilIso) } catch (_: Exception) { null }
+                if (until != null && target.isAfter(until)) return false
+            }
             if (rec.startsWith("days:")) {
                 val allowed = rec.substring(5).split(",").toSet()
                 return dayOfWeekKey(target) in allowed

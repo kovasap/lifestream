@@ -25,4 +25,29 @@
 
     <color name="widget_icon_primary">#1C1917</color>
     <color name="widget_icon_secondary">#57534E</color>
+
+    <!-- Aspirational Idea Sizes -->
+    <color name="idea_small_accent">#A8A29E</color>
+    <color name="idea_small_bg">#FAFAF9</color>
+    <color name="idea_small_border">#E7E5E4</color>
+    <color name="idea_small_badge_bg">#F5F5F4</color>
+    <color name="idea_small_badge_text">#78716C</color>
+
+    <color name="idea_medium_accent">#6366F1</color>
+    <color name="idea_medium_bg">#FFFFFF</color>
+    <color name="idea_medium_border">#E0E7FF</color>
+    <color name="idea_medium_badge_bg">#EEF2FF</color>
+    <color name="idea_medium_badge_text">#4338CA</color>
+
+    <color name="idea_large_accent">#D97706</color>
+    <color name="idea_large_bg">#FFFDF5</color>
+    <color name="idea_large_border">#FDE68A</color>
+    <color name="idea_large_badge_bg">#FEF3C7</color>
+    <color name="idea_large_badge_text">#B45309</color>
+
+    <color name="idea_xl_accent">#7C3AED</color>
+    <color name="idea_xl_bg">#F5F3FF</color>
+    <color name="idea_xl_border">#C4B5FD</color>
+    <color name="idea_xl_badge_bg">#7C3AED</color>
+    <color name="idea_xl_badge_text">#FFFFFF</color>
 </resources>

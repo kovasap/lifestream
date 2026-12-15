@@ -109,4 +109,13 @@
     ;; Monthly on last Friday (every:1m:-1fri)
     (is (= "Monthly (last Fri)" (dates/format-recurrence-label "every:1m:-1fri")))
     (is (true? (dates/recurrence-matches? "2026-11-27" "every:1m:-1fri" "2026-12-25")))
-    (is (false? (dates/recurrence-matches? "2026-11-27" "every:1m:-1fri" "2026-12-18")))))
+    (is (false? (dates/recurrence-matches? "2026-11-27" "every:1m:-1fri" "2026-12-18"))))
+
+  (testing "recurrence end date (|until:YYYY-MM-DD) stops future occurrences while keeping past ones"
+    (is (= "weekly|until:2026-12-14" (dates/with-recurrence-until "weekly" "2026-12-14")))
+    (is (= "every:2w:sun|until:2026-12-20" (dates/normalize-recurrence "every:2w:sun|until:2026-12-20")))
+    (is (= "Weekly · ends Dec 14" (dates/format-recurrence-label "weekly|until:2026-12-14")))
+    (is (= "weekly" (dates/recurrence-select-value "weekly|until:2026-12-14")))
+    (is (true? (dates/recurrence-matches? "2026-12-01" "daily|until:2026-12-03" "2026-12-01")))
+    (is (true? (dates/recurrence-matches? "2026-12-01" "daily|until:2026-12-03" "2026-12-03")))
+    (is (false? (dates/recurrence-matches? "2026-12-01" "daily|until:2026-12-03" "2026-12-04")))))

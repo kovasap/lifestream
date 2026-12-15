@@ -413,3 +413,93 @@
       ;; Recurring overdue occurrences are capped to 14 days (not 700 days back to 2025!)
       (is (= 14 (count rec-overdue)))
       (is (every? #(clojure.string/starts-with? (:occurrence-key %) "overdue::") overdue)))))
+
+(deftest aspirational-ideas-model-and-sheet-roundtrip-test
+  (testing "size normalization and Google Sheet row roundtrip for Aspirational tab"
+    (is (= :small (model/normalize-idea-size "S")))
+    (is (= :medium (model/normalize-idea-size "medium")))
+    (is (= :large (model/normalize-idea-size "Large")))
+    (is (= :xl (model/normalize-idea-size "XL")))
+    (is (= :medium (model/normalize-idea-size "unknown")))
+
+    (let [ideas [(model/make-idea {:id "i1" :text "Build kayak" :size :xl :tags ["craft"] :order 0 :created-at "2026-12-01T10:00:00Z"})
+                 (model/make-idea {:id "i2" :text "Roast coffee" :size :small :tags ["cooking"] :order 1 :created-at "2026-12-01T10:01:00Z"})]
+          rows (model/ideas->rows ideas)
+          parsed (model/rows->ideas rows)]
+      (is (= model/ideas-sheet-headers (first rows)))
+      (is (= "XL" (second (second rows))))
+      (is (= (model/sort-ideas ideas) parsed))))
+
+  (testing "manual reordering and entry <-> idea conversion"
+    (let [ideas [(model/make-idea {:id "i1" :text "First" :size :small :order 0})
+                 (model/make-idea {:id "i2" :text "Second" :size :medium :order 1})
+                 (model/make-idea {:id "i3" :text "Third" :size :large :order 2})]
+          moved-up (model/reorder-idea-direction ideas "i3" :up "2026-12-01T12:00:00Z")
+          dragged (model/reorder-idea-to-target ideas "i3" "i1" "2026-12-01T12:00:00Z")
+          entry (model/make-entry {:id "e1" :type :task :date "2026-12-10" :time "" :tags ["craft"] :text "Build kayak"})
+          as-idea (model/entry->idea entry 0.0 "2026-12-10T12:00:00Z")
+          back-entry (model/idea->entry as-idea "2026-12-14" 0.0 "2026-12-14T12:00:00Z")]
+      (is (= ["i1" "i3" "i2"] (mapv :id moved-up)))
+      (is (= ["i3" "i1" "i2"] (mapv :id dragged)))
+      (is (= "Build kayak" (:text as-idea)))
+      (is (= ["craft"] (:tags as-idea)))
+      (is (= :medium (:size as-idea)))
+      (is (nil? (:date as-idea)))
+      (is (= :task (:type back-entry)))
+      (is (= "2026-12-14" (:date back-entry)))
+      (is (= "Build kayak" (:text back-entry)))
+      (is (= ["craft"] (:tags back-entry))))))
+
+(deftest multi-device-3way-sync-merge-test
+  (testing "preserves desktop task completions when Android pushes a different local edit"
+    (let [t1 (model/make-entry {:id "t1" :type :task :date "2026-12-15" :text "Buy milk" :completed false :updated-at "2026-12-15T08:00:00Z"})
+          t2 (model/make-entry {:id "t2" :type :task :date "2026-12-15" :text "Send email" :completed false :updated-at "2026-12-15T08:00:00Z"})
+          t3 (model/make-entry {:id "t3" :type :task :date "2026-12-15" :text "Walk dog" :completed false :updated-at "2026-12-15T08:00:00Z"})
+          base [t1 t2 t3]
+          ;; Desktop checked off t1 and t2
+          remote [(assoc t1 :completed true :updated-at "2026-12-15T09:00:00Z")
+                  (assoc t2 :completed true :updated-at "2026-12-15T09:01:00Z")
+                  t3]
+          ;; Android had stale t1/t2 (unchecked) and checked off t3
+          local [t1
+                 t2
+                 (assoc t3 :completed true :updated-at "2026-12-15T09:05:00Z")]
+          merged (model/merge-entries base local remote)
+          by-id (into {} (map (juxt :id identity)) merged)]
+      (is (true? (:completed (get by-id "t1"))))
+      (is (true? (:completed (get by-id "t2"))))
+      (is (true? (:completed (get by-id "t3"))))))
+
+  (testing "3-way merges recurring task completed-dates and respects creations & deletions"
+    (let [rec (model/make-entry {:id "rec1" :type :task :date "2026-12-01" :recurrence "daily"
+                                 :text "Meditate" :completed-dates #{"2026-12-10"}
+                                 :updated-at "2026-12-10T08:00:00Z"})
+          del-remote (model/make-entry {:id "dr" :type :task :date "2026-12-15" :text "Deleted on desktop"
+                                        :updated-at "2026-12-15T08:00:00Z"})
+          del-local (model/make-entry {:id "dl" :type :task :date "2026-12-15" :text "Deleted on phone"
+                                       :updated-at "2026-12-15T08:00:00Z"})
+          base [rec del-remote del-local]
+          remote [(assoc rec :completed-dates #{"2026-12-10" "2026-12-14"} :updated-at "2026-12-14T10:00:00Z")
+                  del-local
+                  (model/make-entry {:id "new-r" :type :task :date "2026-12-15" :text "Added on desktop"})]
+          local [(assoc rec :completed-dates #{"2026-12-10" "2026-12-15"} :updated-at "2026-12-15T10:00:00Z")
+                 del-remote
+                 (model/make-entry {:id "new-l" :type :task :date "2026-12-15" :text "Added on phone"})]
+          merged (model/merge-entries base local remote)
+          by-id (into {} (map (juxt :id identity)) merged)]
+      (is (= #{"2026-12-10" "2026-12-14" "2026-12-15"} (:completed-dates (get by-id "rec1"))))
+      (is (nil? (get by-id "dr")))
+      (is (nil? (get by-id "dl")))
+      (is (some? (get by-id "new-r")))
+      (is (some? (get by-id "new-l")))))
+
+  (testing "3-way merges aspirational ideas across devices"
+    (let [i1 (model/make-idea {:id "i1" :text "Kayak" :size :large :order 0 :updated-at "2026-12-15T08:00:00Z"})
+          i2 (model/make-idea {:id "i2" :text "Coffee" :size :small :order 1 :updated-at "2026-12-15T08:00:00Z"})
+          base [i1 i2]
+          remote [(assoc i1 :size :xl :updated-at "2026-12-15T09:00:00Z") i2]
+          local [i1 (assoc i2 :text "Roast espresso" :updated-at "2026-12-15T09:05:00Z")]
+          merged (model/merge-ideas base local remote)
+          by-id (into {} (map (juxt :id identity)) merged)]
+      (is (= :xl (:size (get by-id "i1"))))
+      (is (= "Roast espresso" (:text (get by-id "i2")))))))

@@ -94,6 +94,12 @@ class EntryTest {
         // Monthly on last Friday
         assertTrue(Entry.recurrenceMatches("2026-11-27", "every:1m:-1fri", "2026-12-25"))
         assertFalse(Entry.recurrenceMatches("2026-11-27", "every:1m:-1fri", "2026-12-18"))
+
+        // Recurrence with |until:YYYY-MM-DD keeps past/inclusive dates and stops future ones
+        assertEquals("daily|until:2026-12-14", Entry.normalizeRecurrence("daily|until:2026-12-14"))
+        assertTrue(Entry.recurrenceMatches("2026-12-01", "daily|until:2026-12-14", "2026-12-10"))
+        assertTrue(Entry.recurrenceMatches("2026-12-01", "daily|until:2026-12-14", "2026-12-14"))
+        assertFalse(Entry.recurrenceMatches("2026-12-01", "daily|until:2026-12-14", "2026-12-15"))
     }
 
     @Test

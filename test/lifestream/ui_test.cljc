@@ -102,7 +102,7 @@
         google-st (assoc demo-st :storage-mode :google)
         demo-tree (ui/root-view demo-st)
         google-tree (ui/root-view google-st)]
-    (is (= "is-android-app" (:class (node-attrs demo-tree))))
+    (is (some #(= "is-android-app" %) (:class (node-attrs demo-tree))))
     (is (= 1 (count (find-nodes demo-tree #(= :button.icon-btn.btn-android-settings (first %))))))
     (is (= 1 (count (find-nodes google-tree #(= :button.icon-btn.btn-android-settings (first %))))))))
 
@@ -191,6 +191,8 @@
   (let [st (assoc (actions/initial-state {:today "2026-12-01"})
                   :storage-mode :google
                   :auth-status :ready
+                  :access-token "tok"
+                  :spreadsheet-id "sheet-1"
                   :open-dropdown :header-more
                   :window-before 0
                   :window-after 0
@@ -244,3 +246,53 @@
     (is (= 4 (count all-checkboxes)))
     ;; No overdue section when there are no uncompleted past tasks
     (is (= 0 (count (find-nodes no-overdue-tree #(= :div.overdue-block (first %))))))))
+
+(deftest aspirational-panel-renders-size-styled-cards-and-mobile-switcher-test
+  (let [st (assoc (actions/initial-state {:today "2026-12-08"})
+                  :storage-mode :demo
+                  :auth-status :ready
+                  :window-before 0
+                  :window-after 0
+                  :ideas [(model/make-idea {:id "i-xl" :text "Build kayak" :size :xl :order 0})
+                          (model/make-idea {:id "i-sm" :text "Sort photos" :size :small :order 1})])
+        tree (ui/root-view st)
+        panel (find-nodes tree #(= :aside.ideas-panel (first %)))
+        cards (find-nodes tree #(= :div.idea-card (first %)))
+        xl-badges (find-nodes tree #(and (= :span.idea-size-badge (first %))
+                                         (= "XL" (last %))))
+        tabs (find-nodes tree #(= :button.mobile-pane-tab (first %)))]
+    (is (= 1 (count panel)))
+    (is (= 2 (count cards)))
+    (is (some #(= "size-xl" %) (:class (node-attrs (first cards)))))
+    (is (some #(= "size-small" %) (:class (node-attrs (second cards)))))
+    (is (= 1 (count xl-badges)))
+    (is (= 2 (count tabs)))))
+
+(deftest read-only-banner-and-complete-end-series-button-test
+  (let [disconnected (assoc (actions/initial-state {:today "2026-12-14"})
+                            :storage-mode :google
+                            :auth-status :ready
+                            :token-expired? true
+                            :spreadsheet-id "sheet-1"
+                            :window-before 0
+                            :window-after 0
+                            :entries [(model/make-entry {:id "t1" :type :task :date "2026-12-14" :text "Check"})])
+        ro-tree (ui/root-view disconnected)
+        rec-editing (assoc (actions/initial-state {:today "2026-12-14"})
+                           :storage-mode :demo
+                           :auth-status :ready
+                           :editing-id "r1"
+                           :window-before 0
+                           :window-after 0
+                           :entries [(model/make-entry {:id "r1" :type :task :date "2026-12-14" :recurrence "daily" :text "Meds"})])
+        rec-tree (ui/root-view rec-editing)
+        ev-editing (assoc rec-editing
+                          :entries [(model/make-entry {:id "r1" :type :event :date "2026-12-14" :recurrence "daily" :text "Sync"})])
+        ev-tree (ui/root-view ev-editing)]
+    (is (= 1 (count (find-nodes ro-tree #(= :div.read-only-banner (first %))))))
+    (is (every? #(true? (:disabled (node-attrs %)))
+                (find-nodes ro-tree #(= :input.task-checkbox (first %)))))
+    (is (= 0 (count (find-nodes ro-tree #(= :div.day-quick-add (first %))))))
+    ;; Recurring task shows "Complete & stop future" button; recurring event does not
+    (is (= 1 (count (find-nodes rec-tree #(= :button.btn.btn-secondary.btn-sm.btn-end-series (first %))))))
+    (is (= 0 (count (find-nodes ev-tree #(= :button.btn.btn-secondary.btn-sm.btn-end-series (first %))))))))

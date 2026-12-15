@@ -279,19 +279,39 @@
   (when-let [idx (weekday-index iso)]
     (nth weekday-keys idx)))
 
+(defn split-recurrence-until
+  "Splits an optional '|until:YYYY-MM-DD' suffix from a recurrence string, returning
+   {:base <rule-without-until> :until <normalized-iso-or-nil>}."
+  [r]
+  (if-not (string? r)
+    {:base "" :until nil}
+    (let [s (str/trim r)]
+      (if-let [[_ base until-raw] (re-matches #"(?i)^(.*?)\|until:([^\s|]+)$" s)]
+        {:base (str/trim base)
+         :until (normalize-date until-raw)}
+        {:base s :until nil}))))
+
+(defn recurrence-until [r]
+  (:until (split-recurrence-until r)))
+
+(defn recurrence-base [r]
+  (:base (split-recurrence-until r)))
+
 (defn custom-days-recurrence? [r]
-  (and (string? r) (str/starts-with? (str/lower-case (str/trim r)) "days:")))
+  (let [b (recurrence-base r)]
+    (and (string? b) (str/starts-with? (str/lower-case (str/trim b)) "days:"))))
 
 (defn parse-recurrence-days
   "Extracts the set of weekday keys (e.g. #{\"mon\" \"tue\" \"thu\"}) from 'days:mon,tue,thu'."
   [r]
-  (if-not (custom-days-recurrence? r)
-    #{}
-    (let [body (subs (str/lower-case (str/trim r)) 5)]
-      (->> (str/split body #",")
-           (map str/trim)
-           (filter #(contains? weekday-key-order %))
-           set))))
+  (let [b (recurrence-base r)]
+    (if-not (custom-days-recurrence? b)
+      #{}
+      (let [body (subs (str/lower-case (str/trim b)) 5)]
+        (->> (str/split body #",")
+             (map str/trim)
+             (filter #(contains? weekday-key-order %))
+             set)))))
 
 (defn format-recurrence-days
   "Formats a set/seq of weekday keys into canonical 'days:mon,tue,thu', or '' if empty."
@@ -329,8 +349,9 @@
    - {:interval N :unit :years}
    Returns nil if `r` is not an `every:` rule."
   [r]
-  (when (string? r)
-    (let [s (str/lower-case (str/trim r))]
+  (let [b (recurrence-base r)]
+    (when (and (string? b) (not (str/blank? b)))
+      (let [s (str/lower-case (str/trim b))]
       (when-let [[_ n-str u-str spec] (re-matches #"^every:(\d{1,2})([dwmy])(?::([a-z0-9,-]+))?$" s)]
         (let [n (parse-int n-str)]
           (when (and n (<= 1 n 99))
@@ -361,7 +382,7 @@
 
               "y" {:interval n :unit :years}
 
-              nil)))))))
+              nil))))))))
 
 (defn format-custom-recurrence
   "Formats a custom recurrence map into its canonical storage string."
@@ -409,7 +430,7 @@
 (defn custom-recurrence? [r]
   (boolean (parse-custom-recurrence r)))
 
-(defn normalize-recurrence [r]
+(defn- normalize-base-recurrence [r]
   (let [s (if (string? r) (str/lower-case (str/trim r)) "")]
     (cond
       (contains? #{"daily" "weekdays" "weekly" "monthly" "yearly"} s) s
@@ -419,10 +440,27 @@
                                       "")
       :else "")))
 
+(defn normalize-recurrence [r]
+  (let [{:keys [base until]} (split-recurrence-until r)
+        norm-base (normalize-base-recurrence base)]
+    (cond
+      (str/blank? norm-base) ""
+      until (str norm-base "|until:" until)
+      :else norm-base)))
+
+(defn with-recurrence-until
+  "Attaches (or replaces) an inclusive '|until:YYYY-MM-DD' end date on a recurrence rule."
+  [r until-iso]
+  (let [base (normalize-base-recurrence (recurrence-base r))
+        u (normalize-date until-iso)]
+    (if (and (not (str/blank? base)) u)
+      (str base "|until:" u)
+      (normalize-recurrence r))))
+
 (defn recurrence-select-value
   "Maps a stored recurrence value to the <select> dropdown option key."
   [r]
-  (let [norm (normalize-recurrence r)]
+  (let [norm (normalize-base-recurrence (recurrence-base r))]
     (cond
       (custom-days-recurrence? norm) "custom-days"
       (custom-recurrence? norm) "custom"
@@ -431,41 +469,46 @@
 (defn format-recurrence-label
   "Returns a human-readable badge label for any recurrence rule."
   [r]
-  (let [norm (normalize-recurrence r)]
-    (cond
-      (str/blank? norm) ""
+  (let [{:keys [base until]} (split-recurrence-until (normalize-recurrence r))
+        norm base
+        base-label
+        (cond
+          (str/blank? norm) ""
 
-      (custom-days-recurrence? norm)
-      (->> (parse-recurrence-days norm)
-           (sort-by weekday-key-order)
-           (map weekday-short-by-key)
-           (str/join ", "))
+          (custom-days-recurrence? norm)
+          (->> (parse-recurrence-days norm)
+               (sort-by weekday-key-order)
+               (map weekday-short-by-key)
+               (str/join ", "))
 
-      (custom-recurrence? norm)
-      (let [{:keys [interval unit days month-mode day nth weekday]} (parse-custom-recurrence norm)]
-        (case unit
-          :days (str "Every " interval " days")
-          :weeks
-          (if (seq days)
-            (let [ds (->> days (sort-by weekday-key-order) (map weekday-short-by-key) (str/join ", "))]
-              (str "Every " interval " wks (" ds ")"))
-            (str "Every " interval " weeks"))
-          :months
-          (let [prefix (if (= interval 1) "Monthly" (str "Every " interval " mos"))]
-            (cond
-              (= month-mode :nth-weekday)
-              (str prefix " (" (get nth-weekday-labels nth (str nth)) " "
-                   (get weekday-short-by-key weekday weekday) ")")
+          (custom-recurrence? norm)
+          (let [{:keys [interval unit days month-mode day nth weekday]} (parse-custom-recurrence norm)]
+            (case unit
+              :days (str "Every " interval " days")
+              :weeks
+              (if (seq days)
+                (let [ds (->> days (sort-by weekday-key-order) (map weekday-short-by-key) (str/join ", "))]
+                  (str "Every " interval " wks (" ds ")"))
+                (str "Every " interval " weeks"))
+              :months
+              (let [prefix (if (= interval 1) "Monthly" (str "Every " interval " mos"))]
+                (cond
+                  (= month-mode :nth-weekday)
+                  (str prefix " (" (get nth-weekday-labels nth (str nth)) " "
+                       (get weekday-short-by-key weekday weekday) ")")
 
-              (some? day)
-              (str prefix " (day " day ")")
+                  (some? day)
+                  (str prefix " (day " day ")")
 
-              :else
-              (if (= interval 1) "Monthly" (str "Every " interval " months"))))
-          :years (str "Every " interval " years")
-          norm))
+                  :else
+                  (if (= interval 1) "Monthly" (str "Every " interval " months"))))
+              :years (str "Every " interval " years")
+              norm))
 
-      :else (get recurrence-labels norm norm))))
+          :else (get recurrence-labels norm norm))]
+    (if (and (not (str/blank? base-label)) until)
+      (str base-label " · ends " (format-short-date until))
+      base-label)))
 
 (defn- week-sunday-epoch [iso]
   (when-let [z (iso->days iso)]
@@ -474,7 +517,8 @@
 (defn recurrence-matches?
   "Returns true if an entry starting on `start-iso` with `recurrence` occurs on `target-iso`."
   [start-iso recurrence target-iso]
-  (let [rec (normalize-recurrence recurrence)]
+  (let [{:keys [base until]} (split-recurrence-until (normalize-recurrence recurrence))
+        rec base]
     (cond
       (or (not (valid-date? start-iso)) (not (valid-date? target-iso)))
       false
@@ -483,6 +527,9 @@
       (= start-iso target-iso)
 
       (neg? (compare target-iso start-iso))
+      false
+
+      (and until (pos? (compare target-iso until)))
       false
 
       (custom-days-recurrence? rec)
@@ -545,12 +592,14 @@
   "Advances `start-iso` to the first date >= `min-iso` that matches `recurrence`.
    Returns `start-iso` unchanged if it is already >= `min-iso` or non-recurring."
   [start-iso recurrence min-iso]
-  (let [rec (normalize-recurrence recurrence)]
+  (let [{:keys [base until]} (split-recurrence-until (normalize-recurrence recurrence))
+        rec base]
     (cond
       (or (str/blank? rec)
           (not (valid-date? start-iso))
           (not (valid-date? min-iso))
-          (not (neg? (compare start-iso min-iso))))
+          (not (neg? (compare start-iso min-iso)))
+          (and until (pos? (compare min-iso until))))
       start-iso
 
       (= rec "daily")

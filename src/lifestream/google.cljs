@@ -6,6 +6,8 @@
 (def ^:private spreadsheet-name "Lifestream")
 (def ^:private default-sheet-title "Entries")
 (def ^:private last-col "L")
+(def ^:private default-ideas-sheet-title "Aspirational")
+(def ^:private ideas-last-col "G")
 
 (def ^:private oauth-scopes
   "https://www.googleapis.com/auth/drive.file")
@@ -28,13 +30,27 @@
       (str "'" v)
       v)))
 
+(defn- safe-plain-text [s]
+  (let [v (or s "")]
+    (if (str/blank? v) "" (str "'" v))))
+
 (defn- rows-for-user-entered [rows]
   (let [[header & data-rows] rows]
     (into [header]
           (map (fn [r]
                  (-> (vec r)
                      (update 1 safe-user-entered-text)
-                     (update 5 safe-user-entered-text)))
+                     (update 5 safe-user-entered-text)
+                     (update 7 safe-plain-text)))
+               data-rows))))
+
+(defn- ideas-rows-for-user-entered [rows]
+  (let [[header & data-rows] rows]
+    (into [header]
+          (map (fn [r]
+                 (-> (vec r)
+                     (update 0 safe-user-entered-text)
+                     (update 2 safe-user-entered-text)))
                data-rows))))
 
 (defn- api-fetch [access-token url {:keys [method body] :or {method "GET"}}]
@@ -80,81 +96,113 @@
         (js/setTimeout poll 120)))))
 
 (defn- request-oauth-token!
-  [{:keys [client-id scope prompt include-granted? on-success on-error]}]
-  (wait-for-gis
-   4000
-   (fn [oauth2]
-     (try
-       (let [cfg (clj->js
-                  (cond-> {"client_id" client-id
-                           "scope" scope
-                           "callback"
-                           (fn [resp]
-                             (if-let [err (gobj/get resp "error")]
-                               (on-error (or (gobj/get resp "error_description")
-                                             (str "Google sign-in error: " err)))
-                               (let [token (gobj/get resp "access_token")
-                                     expires-in (or (gobj/get resp "expires_in") 3600)
-                                     expires-at (+ (.now js/Date) (* expires-in 1000))]
-                                 (on-success {:access-token token
-                                              :expires-at expires-at}))))
-                           "error_callback"
-                           (fn [err]
-                             (let [t (when err (gobj/get err "type"))]
-                               (on-error
-                                (case t
-                                  "popup_closed" "Google sign-in window was closed before completing."
-                                  "popup_failed_to_open" "Sign-in popup was blocked by your browser. Please allow popups for this site."
-                                  "Google sign-in could not be completed."))))}
-                    include-granted? (assoc "include_granted_scopes" true)))
-             client (js-invoke oauth2 "initTokenClient" cfg)]
-         (js-invoke client "requestAccessToken" (clj->js {"prompt" (or prompt "")})))
-       (catch :default e
-         (on-error (or (.-message e) "Failed to initialize Google sign-in.")))))
-   (fn []
-     (on-error "Google Identity Services failed to load. Check your internet connection and reload the page."))))
+  [{:keys [client-id scope prompt hint include-granted? structured-error? on-success on-error]}]
+  (let [emit-error (fn [err-type msg]
+                     (if structured-error?
+                       (on-error {:type err-type :message msg})
+                       (on-error msg)))]
+    (wait-for-gis
+     4000
+     (fn [oauth2]
+       (try
+         (let [has-hint? (and (string? hint) (not (str/blank? hint)))
+               cfg (clj->js
+                    (cond-> {"client_id" client-id
+                             "scope" scope
+                             "callback"
+                             (fn [resp]
+                               (if-let [err (gobj/get resp "error")]
+                                 (let [err-s (str err)
+                                       err-type (if (contains? #{"login_required" "interaction_required" "consent_required" "account_selection_required"} err-s)
+                                                  :interaction-required
+                                                  :oauth-error)]
+                                   (emit-error err-type
+                                               (or (gobj/get resp "error_description")
+                                                   (str "Google sign-in error: " err-s))))
+                                 (let [token (gobj/get resp "access_token")
+                                       expires-in (or (gobj/get resp "expires_in") 3600)
+                                       expires-at (+ (.now js/Date) (* expires-in 1000))]
+                                   (on-success {:access-token token
+                                                :expires-at expires-at}))))
+                             "error_callback"
+                             (fn [err]
+                               (let [t (when err (gobj/get err "type"))]
+                                 (case t
+                                   "popup_closed"
+                                   (emit-error :popup-closed "Google sign-in window was closed before completing.")
+                                   "popup_failed_to_open"
+                                   (emit-error :popup-blocked "Sign-in popup was blocked by your browser. Please allow popups for this site.")
+                                   (emit-error :other "Google sign-in could not be completed."))))}
+                      include-granted? (assoc "include_granted_scopes" true)
+                      has-hint? (assoc "hint" (str/trim hint))))
+               override-cfg (clj->js
+                             (cond-> {"prompt" (if (some? prompt) prompt "")}
+                               has-hint? (assoc "hint" (str/trim hint))))
+               client (js-invoke oauth2 "initTokenClient" cfg)]
+           (js-invoke client "requestAccessToken" override-cfg))
+         (catch :default e
+           (emit-error :other (or (.-message e) "Failed to initialize Google sign-in.")))))
+     (fn []
+       (emit-error :gis-unavailable "Google Identity Services failed to load. Check your internet connection and reload the page.")))))
 
 (defn sign-in!
   "Prompts the user to sign into Google via Google Identity Services OAuth2 token flow."
-  [{:keys [client-id prompt on-success on-error]}]
+  [{:keys [client-id prompt hint on-success on-error]}]
   (request-oauth-token!
    {:client-id client-id
     :scope oauth-scopes
-    :prompt (or prompt "select_account")
+    :prompt (if (some? prompt) prompt "select_account")
+    :hint hint
     :on-success on-success
     :on-error on-error}))
 
 (defn silent-refresh!
-  "Attempts a non-interactive token refresh after page reload when the cached token expired."
-  [{:keys [client-id on-success on-error]}]
+  "Attempts a non-interactive token refresh (prompt='none' + account hint) without
+   showing an interactive account chooser or consent screen."
+  [{:keys [client-id hint on-success on-error]}]
   (request-oauth-token!
    {:client-id client-id
     :scope oauth-scopes
-    :prompt ""
+    :prompt "none"
+    :hint hint
+    :structured-error? true
     :on-success #(on-success (assoc % :silent? true))
     :on-error on-error}))
 
 (defn request-tasks-token!
   "Requests incremental read-only access to Google Tasks only when importing tasks."
-  [{:keys [client-id on-success on-error]}]
+  [{:keys [client-id hint on-success on-error]}]
   (request-oauth-token!
    {:client-id client-id
     :scope tasks-readonly-scope
     :prompt ""
+    :hint hint
     :include-granted? true
     :on-success on-success
     :on-error on-error}))
 
 (defn request-calendar-token!
   "Requests incremental read-only access to Google Calendar only when importing events."
-  [{:keys [client-id on-success on-error]}]
+  [{:keys [client-id hint on-success on-error]}]
   (request-oauth-token!
    {:client-id client-id
     :scope calendar-readonly-scope
     :prompt ""
+    :hint hint
     :include-granted? true
     :on-success on-success
     :on-error on-error}))
+
+(defn fetch-user-email!
+  "Fetches the signed-in Google account email via Drive about.get (works with drive.file scope)
+   so future token refreshes can pass `hint` and skip the account chooser."
+  [access-token]
+  (-> (api-fetch access-token "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)" {})
+      (.then (fn [res]
+               (let [email (get-in res [:user :emailAddress])]
+                 (when (and (string? email) (not (str/blank? email)))
+                   (str/trim email)))))
+      (.catch (fn [_] nil))))
 
 (defn revoke-token! [access-token]
   (when-let [oauth2 (gis-oauth2)]
@@ -294,6 +342,74 @@
                       :body {:requests (build-sheet-styling-requests sheet-id)}})
           (.catch (fn [_] nil))))))
 
+(defn- build-ideas-styling-requests [sheet-id]
+  (let [grid (fn [r1 r2 c1 c2]
+               (cond-> {:sheetId sheet-id
+                        :startRowIndex r1
+                        :startColumnIndex c1
+                        :endColumnIndex c2}
+                 r2 (assoc :endRowIndex r2)))]
+    [{:updateSheetProperties
+      {:properties {:sheetId sheet-id
+                    :gridProperties {:frozenRowCount 1}}
+       :fields "gridProperties.frozenRowCount"}}
+     {:repeatCell
+      {:range (grid 0 1 0 7)
+       :cell {:userEnteredFormat
+              {:backgroundColor {:red 0.961 :green 0.945 :blue 0.984}
+               :textFormat {:bold true
+                            :fontSize 10
+                            :foregroundColor {:red 0.11 :green 0.098 :blue 0.09}}
+               :verticalAlignment "MIDDLE"
+               :borders {:bottom {:style "SOLID"
+                                  :color {:red 0.80 :green 0.82 :blue 0.85}}}}}
+       :fields "userEnteredFormat(backgroundColor,textFormat,verticalAlignment,borders)"}}
+     {:repeatCell
+      {:range (grid 1 nil 0 7)
+       :cell {:userEnteredFormat {:verticalAlignment "TOP"}}
+       :fields "userEnteredFormat.verticalAlignment"}}
+     {:repeatCell
+      {:range (grid 1 nil 0 1)
+       :cell {:userEnteredFormat {:wrapStrategy "WRAP"}}
+       :fields "userEnteredFormat.wrapStrategy"}}
+     {:setDataValidation
+      {:range (grid 1 nil 1 2)
+       :rule {:condition {:type "ONE_OF_LIST"
+                          :values [{:userEnteredValue "small"}
+                                   {:userEnteredValue "medium"}
+                                   {:userEnteredValue "large"}
+                                   {:userEnteredValue "XL"}]}
+              :showCustomUi true
+              :strict false}}}
+     {:repeatCell
+      {:range (grid 1 nil 2 3)
+       :cell {:userEnteredFormat {:wrapStrategy "WRAP"}}
+       :fields "userEnteredFormat.wrapStrategy"}}
+     {:repeatCell
+      {:range (grid 1 nil 3 7)
+       :cell {:userEnteredFormat
+              {:textFormat {:foregroundColor {:red 0.45 :green 0.43 :blue 0.41}
+                            :fontSize 9}}}
+       :fields "userEnteredFormat.textFormat"}}
+     (col-width-req sheet-id 0 420)
+     (col-width-req sheet-id 1 100)
+     (col-width-req sheet-id 2 180)
+     (col-width-req sheet-id 3 70)
+     (col-width-req sheet-id 4 180)
+     (col-width-req sheet-id 5 165)
+     (col-width-req sheet-id 6 165)]))
+
+(defn apply-ideas-styling! [access-token spreadsheet-id sheet-id]
+  (if (nil? sheet-id)
+    (js/Promise.resolve nil)
+    (let [url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                   (js/encodeURIComponent spreadsheet-id)
+                   ":batchUpdate")]
+      (-> (api-fetch access-token url
+                     {:method "POST"
+                      :body {:requests (build-ideas-styling-requests sheet-id)}})
+          (.catch (fn [_] nil))))))
+
 (defn- write-header-row [access-token spreadsheet-id sheet-title]
   (let [rng (a1-range sheet-title (str "A1:" last-col "1"))
         url (str "https://sheets.googleapis.com/v4/spreadsheets/"
@@ -306,6 +422,67 @@
                 :body {:range rng
                        :majorDimension "ROWS"
                        :values [model/sheet-headers]}})))
+
+(defn- write-ideas-header-row [access-token spreadsheet-id sheet-title]
+  (let [rng (a1-range sheet-title (str "A1:" ideas-last-col "1"))
+        url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                 (js/encodeURIComponent spreadsheet-id)
+                 "/values/"
+                 (js/encodeURIComponent rng)
+                 "?valueInputOption=RAW")]
+    (api-fetch access-token url
+               {:method "PUT"
+                :body {:range rng
+                       :majorDimension "ROWS"
+                       :values [model/ideas-sheet-headers]}})))
+
+(defn- add-ideas-sheet! [access-token spreadsheet-id]
+  (let [url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                 (js/encodeURIComponent spreadsheet-id)
+                 ":batchUpdate")]
+    (-> (api-fetch access-token url
+                   {:method "POST"
+                    :body {:requests [{:addSheet {:properties {:title default-ideas-sheet-title
+                                                               :gridProperties {:frozenRowCount 1}}}}]}})
+        (.then (fn [res]
+                 (let [props (get-in res [:replies 0 :addSheet :properties])
+                       sid (:sheetId props)
+                       title (or (:title props) default-ideas-sheet-title)]
+                   (-> (write-ideas-header-row access-token spreadsheet-id title)
+                       (.then (fn [_] (apply-ideas-styling! access-token spreadsheet-id sid)))
+                       (.then (fn [_]
+                                {:ideas-sheet-title title
+                                 :ideas []
+                                 :ideas-row-count 1})))))))))
+
+(defn- load-ideas-tab [access-token spreadsheet-id sheets]
+  (let [ideas-sheet (some #(when (= (str/lower-case (or (get-in % [:properties :title]) ""))
+                                    (str/lower-case default-ideas-sheet-title))
+                             %)
+                          sheets)]
+    (if-not ideas-sheet
+      (add-ideas-sheet! access-token spreadsheet-id)
+      (let [props (:properties ideas-sheet)
+            title (or (:title props) default-ideas-sheet-title)
+            sid (:sheetId props)
+            rng (a1-range title (str "A1:" ideas-last-col))
+            vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                          (js/encodeURIComponent spreadsheet-id)
+                          "/values/"
+                          (js/encodeURIComponent rng))]
+        (-> (api-fetch access-token vals-url {})
+            (.then (fn [val-res]
+                     (let [rows (or (:values val-res) [])]
+                       (if (empty? rows)
+                         (-> (write-ideas-header-row access-token spreadsheet-id title)
+                             (.then (fn [_] (apply-ideas-styling! access-token spreadsheet-id sid)))
+                             (.then (fn [_]
+                                      {:ideas-sheet-title title
+                                       :ideas []
+                                       :ideas-row-count 1})))
+                         {:ideas-sheet-title title
+                          :ideas (model/rows->ideas rows)
+                          :ideas-row-count (count rows)})))))))))
 
 (defn- find-lifestream-spreadsheet [access-token]
   (let [q (str "name = '" spreadsheet-name "' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false")
@@ -326,19 +503,30 @@
                    {:method "POST"
                     :body {:properties {:title spreadsheet-name}
                            :sheets [{:properties {:title default-sheet-title
+                                                  :gridProperties {:frozenRowCount 1}}}
+                                    {:properties {:title default-ideas-sheet-title
                                                   :gridProperties {:frozenRowCount 1}}}]}})
         (.then (fn [sheet]
                  (let [sid (:spreadsheetId sheet)
                        props (get-in sheet [:sheets 0 :properties])
                        title (or (:title props) default-sheet-title)
-                       sheet-id (:sheetId props)]
-                   (-> (write-header-row access-token sid title)
-                       (.then (fn [_] (apply-sheet-styling! access-token sid sheet-id)))
+                       sheet-id (:sheetId props)
+                       ideas-props (get-in sheet [:sheets 1 :properties])
+                       ideas-title (or (:title ideas-props) default-ideas-sheet-title)
+                       ideas-sheet-id (:sheetId ideas-props)]
+                   (-> (js/Promise.all
+                        #js [(-> (write-header-row access-token sid title)
+                                 (.then (fn [_] (apply-sheet-styling! access-token sid sheet-id))))
+                             (-> (write-ideas-header-row access-token sid ideas-title)
+                                 (.then (fn [_] (apply-ideas-styling! access-token sid ideas-sheet-id))))])
                        (.then (fn [_]
                                 {:spreadsheet-id sid
                                  :sheet-title title
                                  :entries []
                                  :row-count 1
+                                 :ideas-sheet-title ideas-title
+                                 :ideas []
+                                 :ideas-row-count 1
                                  :created? true})))))))))
 
 (declare save-entries!)
@@ -360,48 +548,100 @@
                        vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
                                      (js/encodeURIComponent spreadsheet-id)
                                      "/values/"
-                                     (js/encodeURIComponent rng))]
-                   (-> (api-fetch access-token vals-url {})
-                       (.then (fn [val-res]
-                                (let [rows (or (:values val-res) [])]
-                                  (if (empty? rows)
-                                    (-> (write-header-row access-token spreadsheet-id chosen-title)
-                                        (.then (fn [_] (apply-sheet-styling! access-token spreadsheet-id sheet-id)))
-                                        (.then (fn [_]
-                                                 {:spreadsheet-id spreadsheet-id
-                                                  :sheet-title chosen-title
-                                                  :entries []
-                                                  :row-count 1
-                                                  :created? false})))
-                                    (let [entries (model/rows->entries rows)
-                                          needs-migration? (not= (first rows) model/sheet-headers)]
-                                      (if needs-migration?
-                                        ;; Upgrade legacy column order & apply column-specific styling
-                                        (-> (save-entries! access-token spreadsheet-id chosen-title entries (count rows))
-                                            (.then (fn [save-res]
-                                                     (-> (apply-sheet-styling! access-token spreadsheet-id sheet-id)
-                                                         (.then (fn [_]
-                                                                  {:spreadsheet-id spreadsheet-id
-                                                                   :sheet-title chosen-title
-                                                                   :entries entries
-                                                                   :row-count (:row-count save-res)
-                                                                   :created? false}))))))
-                                        {:spreadsheet-id spreadsheet-id
-                                         :sheet-title chosen-title
-                                         :entries entries
-                                         :row-count (count rows)
-                                         :created? false})))))))))))))
+                                     (js/encodeURIComponent rng))
+                       entries-p
+                       (-> (api-fetch access-token vals-url {})
+                           (.then (fn [val-res]
+                                    (let [rows (or (:values val-res) [])]
+                                      (if (empty? rows)
+                                        (-> (write-header-row access-token spreadsheet-id chosen-title)
+                                            (.then (fn [_] (apply-sheet-styling! access-token spreadsheet-id sheet-id)))
+                                            (.then (fn [_]
+                                                     {:spreadsheet-id spreadsheet-id
+                                                      :sheet-title chosen-title
+                                                      :entries []
+                                                      :row-count 1
+                                                      :created? false})))
+                                        (let [entries (model/rows->entries rows)
+                                              needs-migration? (not= (first rows) model/sheet-headers)]
+                                          (if needs-migration?
+                                            (-> (save-entries! access-token spreadsheet-id chosen-title entries (count rows))
+                                                (.then (fn [save-res]
+                                                         (-> (apply-sheet-styling! access-token spreadsheet-id sheet-id)
+                                                             (.then (fn [_]
+                                                                      {:spreadsheet-id spreadsheet-id
+                                                                       :sheet-title chosen-title
+                                                                       :entries entries
+                                                                       :row-count (:row-count save-res)
+                                                                       :created? false}))))))
+                                            {:spreadsheet-id spreadsheet-id
+                                             :sheet-title chosen-title
+                                             :entries entries
+                                             :row-count (count rows)
+                                             :created? false})))))))
+                       ideas-p (-> (load-ideas-tab access-token spreadsheet-id sheets)
+                                   (.catch (fn [_]
+                                             {:ideas-sheet-title default-ideas-sheet-title
+                                              :ideas []
+                                              :ideas-row-count 1})))]
+                   (-> (js/Promise.all #js [entries-p ideas-p])
+                       (.then (fn [pair]
+                                (merge (aget pair 0) (aget pair 1)))))))))))
 
 (defn load-or-create-lifestream!
-  "Finds the user's 'Lifestream' Google Sheet and loads it, or creates one if it doesn't exist."
-  [access-token existing-spreadsheet-id]
-  (if existing-spreadsheet-id
-    (load-existing-spreadsheet access-token existing-spreadsheet-id)
-    (-> (find-lifestream-spreadsheet access-token)
-        (.then (fn [file]
-                 (if-let [sid (:id file)]
-                   (load-existing-spreadsheet access-token sid)
-                   (create-lifestream-spreadsheet access-token)))))))
+  "Finds the user's 'Lifestream' Google Sheet and loads it, or creates one if it doesn't exist.
+   Also resolves the user's Google account email (when not yet known) for account-hinted refreshes."
+  ([access-token existing-spreadsheet-id]
+   (load-or-create-lifestream! access-token existing-spreadsheet-id nil))
+  ([access-token existing-spreadsheet-id existing-email]
+   (let [sheet-p (if existing-spreadsheet-id
+                   (load-existing-spreadsheet access-token existing-spreadsheet-id)
+                   (-> (find-lifestream-spreadsheet access-token)
+                       (.then (fn [file]
+                                (if-let [sid (:id file)]
+                                  (load-existing-spreadsheet access-token sid)
+                                  (create-lifestream-spreadsheet access-token))))))
+         email-p (if (and (string? existing-email) (not (str/blank? existing-email)))
+                   (js/Promise.resolve existing-email)
+                   (fetch-user-email! access-token))]
+     (-> (js/Promise.all #js [sheet-p email-p])
+         (.then (fn [pair]
+                  (let [sheet-data (aget pair 0)
+                        email (aget pair 1)]
+                    (cond-> sheet-data
+                      email (assoc :user-email email)))))))))
+
+(defn fetch-entries!
+  "Fetches the latest entry rows from the Entries tab (single lightweight GET)
+   for 3-way merge before writing."
+  [access-token spreadsheet-id sheet-title]
+  (let [title (or sheet-title default-sheet-title)
+        rng (a1-range title (str "A1:" last-col))
+        vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                      (js/encodeURIComponent spreadsheet-id)
+                      "/values/"
+                      (js/encodeURIComponent rng))]
+    (-> (api-fetch access-token vals-url {})
+        (.then (fn [val-res]
+                 (let [rows (or (:values val-res) [])]
+                   {:entries (model/rows->entries rows)
+                    :row-count (max 1 (count rows))}))))))
+
+(defn fetch-ideas!
+  "Fetches the latest idea rows from the Aspirational tab (single lightweight GET)
+   for 3-way merge before writing."
+  [access-token spreadsheet-id ideas-sheet-title]
+  (let [title (or ideas-sheet-title default-ideas-sheet-title)
+        rng (a1-range title (str "A1:" ideas-last-col))
+        vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                      (js/encodeURIComponent spreadsheet-id)
+                      "/values/"
+                      (js/encodeURIComponent rng))]
+    (-> (api-fetch access-token vals-url {})
+        (.then (fn [val-res]
+                 (let [rows (or (:values val-res) [])]
+                   {:ideas (model/rows->ideas rows)
+                    :row-count (max 1 (count rows))}))))))
 
 (defn save-entries!
   "Writes all entries cleanly to the Lifestream Google Sheet with USER_ENTERED formatting
@@ -423,6 +663,36 @@
         (.then (fn [_]
                  (if (> (or prev-row-count 0) new-count)
                    (let [clear-rng (a1-range sheet-title (str "A" (inc new-count) ":" last-col prev-row-count))
+                         clear-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                                        (js/encodeURIComponent spreadsheet-id)
+                                        "/values/"
+                                        (js/encodeURIComponent clear-rng)
+                                        ":clear")]
+                     (-> (api-fetch access-token clear-url {:method "POST" :body {}})
+                         (.then (fn [_] {:row-count new-count}))))
+                   {:row-count new-count}))))))
+
+(defn save-ideas!
+  "Writes all aspirational project ideas cleanly to the separate Aspirational sheet tab
+   and clears any trailing deleted rows."
+  [access-token spreadsheet-id ideas-sheet-title ideas prev-row-count]
+  (let [title (or ideas-sheet-title default-ideas-sheet-title)
+        rows (ideas-rows-for-user-entered (model/ideas->rows ideas))
+        new-count (count rows)
+        write-rng (a1-range title (str "A1:" ideas-last-col new-count))
+        write-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                       (js/encodeURIComponent spreadsheet-id)
+                       "/values/"
+                       (js/encodeURIComponent write-rng)
+                       "?valueInputOption=USER_ENTERED")]
+    (-> (api-fetch access-token write-url
+                   {:method "PUT"
+                    :body {:range write-rng
+                           :majorDimension "ROWS"
+                           :values rows}})
+        (.then (fn [_]
+                 (if (> (or prev-row-count 0) new-count)
+                   (let [clear-rng (a1-range title (str "A" (inc new-count) ":" ideas-last-col prev-row-count))
                          clear-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
                                         (js/encodeURIComponent spreadsheet-id)
                                         "/values/"

@@ -3,6 +3,7 @@ package com.lifestream.app
 import com.lifestream.app.data.AppSettings
 import com.lifestream.app.data.Entry
 import com.lifestream.app.data.EntryType
+import com.lifestream.app.notifications.ActiveTaskNotification
 import com.lifestream.app.notifications.NotificationPlanner
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -102,5 +103,52 @@ class NotificationPlannerTest {
         // Saturday, Dec 5, 2026 -> Next Saturday is Dec 12, 2026 (strictly next)
         val satOpts = NotificationPlanner.rescheduleOptions(LocalDate.of(2026, 12, 5))
         assertEquals(LocalDate.of(2026, 12, 12), satOpts.last().targetDate)
+    }
+
+    @Test
+    fun taskNotificationIdsToPurgeSelectsCompletedDeletedAndRecurringOccurrenceTasks() {
+        val today = LocalDate.of(2026, 12, 10)
+        val entries = listOf(
+            Entry("t-done", EntryType.TASK, "2026-12-10", text = "Done task", completed = true),
+            Entry("t-open", EntryType.TASK, "2026-12-10", text = "Open task", completed = false),
+            Entry(
+                "rec-done-today",
+                EntryType.TASK,
+                "2026-12-01",
+                text = "Vitamins",
+                recurrence = "daily",
+                completedDates = setOf("2026-12-10")
+            ),
+            Entry(
+                "rec-done-yesterday",
+                EntryType.TASK,
+                "2026-12-01",
+                text = "Stretch",
+                recurrence = "daily",
+                completedDates = setOf("2026-12-09")
+            ),
+            Entry("t-legacy-done", EntryType.TASK, "2026-12-10", text = "Legacy done", completed = true)
+        )
+
+        val doneId = NotificationPlanner.taskNotificationId("t-done")
+        val openId = NotificationPlanner.taskNotificationId("t-open")
+        val recDoneTodayId = NotificationPlanner.taskNotificationId("rec-done-today")
+        val recDoneYestId = NotificationPlanner.taskNotificationId("rec-done-yesterday")
+        val deletedId = NotificationPlanner.taskNotificationId("t-deleted")
+        val legacyDoneId = NotificationPlanner.taskNotificationId("t-legacy-done")
+        val eventId = 500_042
+
+        val active = listOf(
+            ActiveTaskNotification(doneId, "t-done", "2026-12-10"),
+            ActiveTaskNotification(openId, "t-open", "2026-12-10"),
+            ActiveTaskNotification(recDoneTodayId, "rec-done-today", "2026-12-10"),
+            ActiveTaskNotification(recDoneYestId, "rec-done-yesterday", "2026-12-10"),
+            ActiveTaskNotification(deletedId, "t-deleted", "2026-12-10"),
+            ActiveTaskNotification(legacyDoneId, null, null),
+            ActiveTaskNotification(eventId, "ev-1", "2026-12-10")
+        )
+
+        val toPurge = NotificationPlanner.taskNotificationIdsToPurge(entries, active, today)
+        assertEquals(setOf(doneId, recDoneTodayId, deletedId, legacyDoneId), toPurge)
     }
 }

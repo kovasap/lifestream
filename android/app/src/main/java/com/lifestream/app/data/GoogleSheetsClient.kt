@@ -21,6 +21,9 @@ data class LoadedSheet(
     val sheetTitle: String,
     val entries: List<Entry>,
     val rowCount: Int,
+    val ideasSheetTitle: String = "Aspirational",
+    val ideas: List<Idea> = emptyList(),
+    val ideasRowCount: Int = 1,
     val created: Boolean
 )
 
@@ -33,6 +36,8 @@ object GoogleSheetsClient {
     private const val SPREADSHEET_NAME = "Lifestream"
     private const val DEFAULT_SHEET_TITLE = "Entries"
     private const val LAST_COL = "L"
+    private const val DEFAULT_IDEAS_SHEET_TITLE = "Aspirational"
+    private const val IDEAS_LAST_COL = "G"
 
     private fun enc(value: String): String =
         URLEncoder.encode(value, StandardCharsets.UTF_8.name())
@@ -96,15 +101,22 @@ object GoogleSheetsClient {
         }
     }
 
-    private fun rowsToJsonArray(rows: List<List<String>>, escapeUserEntered: Boolean = false): JSONArray {
+    private fun rowsToJsonArray(
+        rows: List<List<String>>,
+        escapeUserEntered: Boolean = false,
+        escapeCols: Set<Int> = setOf(1, 5),
+        plainTextCols: Set<Int> = emptySet()
+    ): JSONArray {
         val outer = JSONArray()
         rows.forEachIndexed { rowIdx, row ->
             val inner = JSONArray()
             row.forEachIndexed { colIdx, cell ->
-                val v = if (escapeUserEntered && rowIdx > 0 && (colIdx == 1 || colIdx == 5)) {
-                    safeUserEnteredText(cell)
-                } else {
-                    cell
+                val v = when {
+                    escapeUserEntered && rowIdx > 0 && colIdx in plainTextCols && cell.isNotBlank() ->
+                        "'$cell"
+                    escapeUserEntered && rowIdx > 0 && colIdx in escapeCols ->
+                        safeUserEnteredText(cell)
+                    else -> cell
                 }
                 inner.put(v)
             }
@@ -354,6 +366,177 @@ object GoogleSheetsClient {
         requestJson(accessToken, url, "PUT", body)
     }
 
+    private fun applyIdeasStyling(accessToken: String, spreadsheetId: String, sheetId: Int?) {
+        if (sheetId == null) return
+        val requests = JSONArray()
+        requests.put(
+            JSONObject().put(
+                "updateSheetProperties",
+                JSONObject()
+                    .put(
+                        "properties",
+                        JSONObject()
+                            .put("sheetId", sheetId)
+                            .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+                    )
+                    .put("fields", "gridProperties.frozenRowCount")
+            )
+        )
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 0, 1, 0, 7))
+                    .put(
+                        "cell",
+                        JSONObject().put(
+                            "userEnteredFormat",
+                            JSONObject()
+                                .put("backgroundColor", JSONObject().put("red", 0.961).put("green", 0.945).put("blue", 0.984))
+                                .put(
+                                    "textFormat",
+                                    JSONObject()
+                                        .put("bold", true)
+                                        .put("fontSize", 10)
+                                        .put("foregroundColor", JSONObject().put("red", 0.11).put("green", 0.098).put("blue", 0.09))
+                                )
+                                .put("verticalAlignment", "MIDDLE")
+                        )
+                    )
+                    .put("fields", "userEnteredFormat(backgroundColor,textFormat,verticalAlignment)")
+            )
+        )
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 0, 7))
+                    .put("cell", JSONObject().put("userEnteredFormat", JSONObject().put("verticalAlignment", "TOP")))
+                    .put("fields", "userEnteredFormat.verticalAlignment")
+            )
+        )
+        for (col in listOf(0, 2)) {
+            requests.put(
+                JSONObject().put(
+                    "repeatCell",
+                    JSONObject()
+                        .put("range", gridRange(sheetId, 1, null, col, col + 1))
+                        .put("cell", JSONObject().put("userEnteredFormat", JSONObject().put("wrapStrategy", "WRAP")))
+                        .put("fields", "userEnteredFormat.wrapStrategy")
+                )
+            )
+        }
+        val sizeVals = JSONArray().apply {
+            listOf("small", "medium", "large", "XL").forEach { put(JSONObject().put("userEnteredValue", it)) }
+        }
+        requests.put(
+            JSONObject().put(
+                "setDataValidation",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 1, 2))
+                    .put(
+                        "rule",
+                        JSONObject()
+                            .put("condition", JSONObject().put("type", "ONE_OF_LIST").put("values", sizeVals))
+                            .put("showCustomUi", true)
+                            .put("strict", false)
+                    )
+            )
+        )
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 3, 7))
+                    .put(
+                        "cell",
+                        JSONObject().put(
+                            "userEnteredFormat",
+                            JSONObject().put(
+                                "textFormat",
+                                JSONObject()
+                                    .put("fontSize", 9)
+                                    .put("foregroundColor", JSONObject().put("red", 0.45).put("green", 0.43).put("blue", 0.41))
+                            )
+                        )
+                    )
+                    .put("fields", "userEnteredFormat.textFormat")
+            )
+        )
+        val widths = listOf(420, 100, 180, 70, 180, 165, 165)
+        widths.forEachIndexed { idx, px -> requests.put(colWidthReq(sheetId, idx, px)) }
+        try {
+            val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}:batchUpdate"
+            requestJson(accessToken, url, "POST", JSONObject().put("requests", requests))
+        } catch (_: Exception) {
+            // Best-effort styling
+        }
+    }
+
+    private fun writeIdeasHeaderRow(accessToken: String, spreadsheetId: String, sheetTitle: String) {
+        val rng = a1Range(sheetTitle, "A1:${IDEAS_LAST_COL}1")
+        val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
+            "/values/${enc(rng)}?valueInputOption=RAW"
+        val body = JSONObject().apply {
+            put("range", rng)
+            put("majorDimension", "ROWS")
+            put("values", rowsToJsonArray(listOf(Idea.SHEET_HEADERS)))
+        }
+        requestJson(accessToken, url, "PUT", body)
+    }
+
+    private fun addIdeasSheet(accessToken: String, spreadsheetId: String): Triple<String, List<Idea>, Int> {
+        val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}:batchUpdate"
+        val req = JSONObject().put(
+            "addSheet",
+            JSONObject().put(
+                "properties",
+                JSONObject()
+                    .put("title", DEFAULT_IDEAS_SHEET_TITLE)
+                    .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+            )
+        )
+        val res = requestJson(accessToken, url, "POST", JSONObject().put("requests", JSONArray().put(req)))
+        val props = res.optJSONArray("replies")?.optJSONObject(0)?.optJSONObject("addSheet")?.optJSONObject("properties")
+        val title = props?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_IDEAS_SHEET_TITLE
+        val sheetId = if (props != null && props.has("sheetId")) props.optInt("sheetId") else null
+        writeIdeasHeaderRow(accessToken, spreadsheetId, title)
+        applyIdeasStyling(accessToken, spreadsheetId, sheetId)
+        return Triple(title, emptyList(), 1)
+    }
+
+    private fun loadIdeasTab(
+        accessToken: String,
+        spreadsheetId: String,
+        sheets: JSONArray?
+    ): Triple<String, List<Idea>, Int> {
+        var ideasProps: JSONObject? = null
+        if (sheets != null) {
+            for (i in 0 until sheets.length()) {
+                val p = sheets.optJSONObject(i)?.optJSONObject("properties")
+                if (p?.optString("title")?.equals(DEFAULT_IDEAS_SHEET_TITLE, ignoreCase = true) == true) {
+                    ideasProps = p
+                    break
+                }
+            }
+        }
+        if (ideasProps == null) {
+            return addIdeasSheet(accessToken, spreadsheetId)
+        }
+        val title = ideasProps.optString("title").takeIf { it.isNotBlank() } ?: DEFAULT_IDEAS_SHEET_TITLE
+        val sheetId = if (ideasProps.has("sheetId")) ideasProps.optInt("sheetId") else null
+        val rng = a1Range(title, "A1:$IDEAS_LAST_COL")
+        val valsUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(rng)}"
+        val valJson = requestJson(accessToken, valsUrl)
+        val rows = jsonArrayToRows(valJson.optJSONArray("values"))
+        if (rows.isEmpty()) {
+            writeIdeasHeaderRow(accessToken, spreadsheetId, title)
+            applyIdeasStyling(accessToken, spreadsheetId, sheetId)
+            return Triple(title, emptyList(), 1)
+        }
+        return Triple(title, Idea.rowsToIdeas(rows), rows.size)
+    }
+
     private fun findLifestreamSpreadsheetId(accessToken: String): String? {
         val q = "name = '$SPREADSHEET_NAME' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false"
         val url = "https://www.googleapis.com/drive/v3/files?q=${enc(q)}" +
@@ -371,14 +554,23 @@ object GoogleSheetsClient {
             put("properties", JSONObject().put("title", SPREADSHEET_NAME))
             put(
                 "sheets",
-                JSONArray().put(
-                    JSONObject().put(
-                        "properties",
-                        JSONObject()
-                            .put("title", DEFAULT_SHEET_TITLE)
-                            .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+                JSONArray()
+                    .put(
+                        JSONObject().put(
+                            "properties",
+                            JSONObject()
+                                .put("title", DEFAULT_SHEET_TITLE)
+                                .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+                        )
                     )
-                )
+                    .put(
+                        JSONObject().put(
+                            "properties",
+                            JSONObject()
+                                .put("title", DEFAULT_IDEAS_SHEET_TITLE)
+                                .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+                        )
+                    )
             )
         }
         val created = requestJson(accessToken, url, "POST", body)
@@ -386,9 +578,23 @@ object GoogleSheetsClient {
         val props = created.optJSONArray("sheets")?.optJSONObject(0)?.optJSONObject("properties")
         val title = props?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_SHEET_TITLE
         val sheetId = if (props != null && props.has("sheetId")) props.optInt("sheetId") else null
+        val ideasProps = created.optJSONArray("sheets")?.optJSONObject(1)?.optJSONObject("properties")
+        val ideasTitle = ideasProps?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_IDEAS_SHEET_TITLE
+        val ideasSheetId = if (ideasProps != null && ideasProps.has("sheetId")) ideasProps.optInt("sheetId") else null
         writeHeaderRow(accessToken, sid, title)
         applySheetStyling(accessToken, sid, sheetId)
-        return LoadedSheet(sid, title, emptyList(), 1, created = true)
+        writeIdeasHeaderRow(accessToken, sid, ideasTitle)
+        applyIdeasStyling(accessToken, sid, ideasSheetId)
+        return LoadedSheet(
+            spreadsheetId = sid,
+            sheetTitle = title,
+            entries = emptyList(),
+            rowCount = 1,
+            ideasSheetTitle = ideasTitle,
+            ideas = emptyList(),
+            ideasRowCount = 1,
+            created = true
+        )
     }
 
     private fun loadExistingSpreadsheet(accessToken: String, spreadsheetId: String): LoadedSheet {
@@ -412,6 +618,12 @@ object GoogleSheetsClient {
         val sheetTitle = chosenProps?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_SHEET_TITLE
         val sheetId = if (chosenProps != null && chosenProps.has("sheetId")) chosenProps.optInt("sheetId") else null
 
+        val (ideasTitle, ideasList, ideasRc) = try {
+            loadIdeasTab(accessToken, spreadsheetId, sheets)
+        } catch (_: Exception) {
+            Triple(DEFAULT_IDEAS_SHEET_TITLE, emptyList(), 1)
+        }
+
         val rng = a1Range(sheetTitle, "A1:$LAST_COL")
         val valsUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(rng)}"
         val valJson = requestJson(accessToken, valsUrl)
@@ -419,7 +631,16 @@ object GoogleSheetsClient {
         if (rows.isEmpty()) {
             writeHeaderRow(accessToken, spreadsheetId, sheetTitle)
             applySheetStyling(accessToken, spreadsheetId, sheetId)
-            return LoadedSheet(spreadsheetId, sheetTitle, emptyList(), 1, created = false)
+            return LoadedSheet(
+                spreadsheetId = spreadsheetId,
+                sheetTitle = sheetTitle,
+                entries = emptyList(),
+                rowCount = 1,
+                ideasSheetTitle = ideasTitle,
+                ideas = ideasList,
+                ideasRowCount = ideasRc,
+                created = false
+            )
         }
         val entries = Entry.rowsToEntries(rows)
         val needsMigration = rows.first() != Entry.SHEET_HEADERS
@@ -435,6 +656,9 @@ object GoogleSheetsClient {
             sheetTitle = sheetTitle,
             entries = entries,
             rowCount = finalRowCount,
+            ideasSheetTitle = ideasTitle,
+            ideas = ideasList,
+            ideasRowCount = ideasRc,
             created = false
         )
     }
@@ -449,6 +673,32 @@ object GoogleSheetsClient {
         } else {
             createLifestreamSpreadsheet(accessToken)
         }
+    }
+
+    fun fetchEntries(
+        accessToken: String,
+        spreadsheetId: String,
+        sheetTitle: String
+    ): Pair<List<Entry>, Int> {
+        val title = sheetTitle.ifBlank { DEFAULT_SHEET_TITLE }
+        val rng = a1Range(title, "A1:$LAST_COL")
+        val valsUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(rng)}"
+        val valJson = requestJson(accessToken, valsUrl)
+        val rows = jsonArrayToRows(valJson.optJSONArray("values"))
+        return Entry.rowsToEntries(rows) to maxOf(1, rows.size)
+    }
+
+    fun fetchIdeas(
+        accessToken: String,
+        spreadsheetId: String,
+        ideasSheetTitle: String
+    ): Pair<List<Idea>, Int> {
+        val title = ideasSheetTitle.ifBlank { DEFAULT_IDEAS_SHEET_TITLE }
+        val rng = a1Range(title, "A1:$IDEAS_LAST_COL")
+        val valsUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(rng)}"
+        val valJson = requestJson(accessToken, valsUrl)
+        val rows = jsonArrayToRows(valJson.optJSONArray("values"))
+        return Idea.rowsToIdeas(rows) to maxOf(1, rows.size)
     }
 
     fun saveEntries(
@@ -466,12 +716,41 @@ object GoogleSheetsClient {
         val body = JSONObject().apply {
             put("range", writeRng)
             put("majorDimension", "ROWS")
-            put("values", rowsToJsonArray(rows, escapeUserEntered = true))
+            put("values", rowsToJsonArray(rows, escapeUserEntered = true, plainTextCols = setOf(7)))
         }
         requestJson(accessToken, writeUrl, "PUT", body)
 
         if (prevRowCount > newCount) {
             val clearRng = a1Range(sheetTitle, "A${newCount + 1}:${LAST_COL}$prevRowCount")
+            val clearUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
+                "/values/${enc(clearRng)}:clear"
+            requestJson(accessToken, clearUrl, "POST", JSONObject())
+        }
+        return newCount
+    }
+
+    fun saveIdeas(
+        accessToken: String,
+        spreadsheetId: String,
+        ideasSheetTitle: String,
+        ideas: List<Idea>,
+        prevRowCount: Int
+    ): Int {
+        val title = ideasSheetTitle.ifBlank { DEFAULT_IDEAS_SHEET_TITLE }
+        val rows = Idea.ideasToRows(ideas)
+        val newCount = rows.size
+        val writeRng = a1Range(title, "A1:${IDEAS_LAST_COL}$newCount")
+        val writeUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
+            "/values/${enc(writeRng)}?valueInputOption=USER_ENTERED"
+        val body = JSONObject().apply {
+            put("range", writeRng)
+            put("majorDimension", "ROWS")
+            put("values", rowsToJsonArray(rows, escapeUserEntered = true, escapeCols = setOf(0, 2)))
+        }
+        requestJson(accessToken, writeUrl, "PUT", body)
+
+        if (prevRowCount > newCount) {
+            val clearRng = a1Range(title, "A${newCount + 1}:${IDEAS_LAST_COL}$prevRowCount")
             val clearUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
                 "/values/${enc(clearRng)}:clear"
             requestJson(accessToken, clearUrl, "POST", JSONObject())

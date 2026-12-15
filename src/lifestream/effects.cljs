@@ -1,14 +1,129 @@
 (ns lifestream.effects
   (:require [lifestream.android-bridge :as android]
             [lifestream.google :as google]
+            [lifestream.model :as model]
             [lifestream.storage :as storage]))
 
 (defonce ^:private runtime
   (atom {:today-node nil
          :initial-scroll-done? false
          :debounce-timer nil
+         :ideas-debounce-timer nil
+         :refresh-timer nil
          :sync-in-flight? false
-         :sync-pending? false}))
+         :sync-pending? false
+         :ideas-sync-in-flight? false
+         :ideas-sync-pending? false
+         :silent-refresh-in-flight? false
+         :last-silent-fail-at 0
+         :needs-gesture-refresh? false
+         :gesture-refresh-tried? false}))
+
+(def ^:private silent-refresh-cooldown-ms 60000)
+(def ^:private refresh-lead-ms (* 5 60 1000))
+
+(defn- token-expired-or-soon? [access-token expires-at margin-ms]
+  (or (nil? access-token)
+      (and (number? expires-at)
+           (<= (- expires-at (.now js/Date)) margin-ms))))
+
+(defn- clear-refresh-timer! []
+  (when-let [t (:refresh-timer @runtime)]
+    (js/clearTimeout t)
+    (swap! runtime assoc :refresh-timer nil)))
+
+(defn- schedule-token-refresh! [state-atom dispatch! expires-at]
+  (clear-refresh-timer!)
+  (when (number? expires-at)
+    (let [delay-ms (max 10000 (- expires-at (.now js/Date) refresh-lead-ms))
+          timer (js/setTimeout
+                 (fn []
+                   (swap! runtime assoc :refresh-timer nil)
+                   (let [st @state-atom]
+                     (when (and (= (:storage-mode st) :google)
+                                (not (:android-mode? st))
+                                (= (:auth-status st) :ready)
+                                (not= (.-visibilityState js/document) "hidden"))
+                       (dispatch! [[:auth/token-refresh-needed]]))))
+                 delay-ms)]
+      (swap! runtime assoc :refresh-timer timer))))
+
+(defn- attempt-silent-refresh!
+  [state-atom dispatch! {:keys [client-id hint force? on-refreshed on-failed]}]
+  (let [st @state-atom
+        cid (or client-id (:google-client-id st))
+        eff-hint (or hint (:user-email st))
+        now (.now js/Date)
+        {:keys [silent-refresh-in-flight? last-silent-fail-at]} @runtime
+        in-cooldown? (and (not force?)
+                          (< (- now (or last-silent-fail-at 0)) silent-refresh-cooldown-ms))]
+    (cond
+      (or (nil? cid) (= "" cid))
+      (when on-failed (on-failed))
+
+      silent-refresh-in-flight?
+      nil
+
+      in-cooldown?
+      (when on-failed (on-failed))
+
+      :else
+      (do
+        (swap! runtime assoc :silent-refresh-in-flight? true)
+        (google/silent-refresh!
+         {:client-id cid
+          :hint eff-hint
+          :on-success (fn [token-info]
+                        (swap! runtime assoc
+                               :silent-refresh-in-flight? false
+                               :last-silent-fail-at 0
+                               :needs-gesture-refresh? false
+                               :gesture-refresh-tried? false)
+                        (dispatch! [[:auth/google-token-received
+                                     (cond-> token-info
+                                       on-refreshed (assoc :skip-reload? true))]])
+                        (when on-refreshed (on-refreshed token-info)))
+          :on-error (fn [err]
+                      (let [popup-blocked? (= (:type err) :popup-blocked)
+                            cur @state-atom
+                            still-valid? (not (token-expired-or-soon?
+                                               (:access-token cur)
+                                               (:token-expires-at cur)
+                                               60000))]
+                        (swap! runtime assoc
+                               :silent-refresh-in-flight? false
+                               :last-silent-fail-at (.now js/Date)
+                               :needs-gesture-refresh? popup-blocked?)
+                        (dispatch! [[:auth/silent-refresh-failed
+                                     {:token-still-valid? still-valid?
+                                      :popup-blocked? popup-blocked?}]])
+                        (when on-failed (on-failed))))})))))
+
+(defn reset-gesture-refresh!
+  "Allows one fresh automatic silent refresh on the next user gesture after wake/focus/online."
+  []
+  (swap! runtime assoc :gesture-refresh-tried? false))
+
+(defn maybe-refresh-on-user-gesture!
+  "Synchronously triggers a non-interactive silent refresh (prompt='none' + hint) inside a
+   direct user gesture (pointerdown/keydown) when the Google session is expired or expiring.
+   Running synchronously inside transient user activation lets browsers permit the
+   auto-closing OAuth check even when background popups are blocked."
+  [state-atom dispatch!]
+  (when-let [st @state-atom]
+    (let [{:keys [silent-refresh-in-flight? gesture-refresh-tried?]} @runtime]
+      (when (and (= (:storage-mode st) :google)
+                 (not (:android-mode? st))
+                 (= (:auth-status st) :ready)
+                 (not (:offline? st))
+                 (or (:token-expired? st)
+                     (token-expired-or-soon? (:access-token st) (:token-expires-at st) 30000))
+                 (not silent-refresh-in-flight?)
+                 (not gesture-refresh-tried?))
+        (swap! runtime assoc
+               :gesture-refresh-tried? true
+               :needs-gesture-refresh? false)
+        (attempt-silent-refresh! state-atom dispatch! {:force? true})))))
 
 (defn- auto-resize-node! [node]
   (when node
@@ -63,8 +178,14 @@
     (js/clearTimeout t)
     (swap! runtime assoc :debounce-timer nil)))
 
+(defn- clear-ideas-debounce! []
+  (when-let [t (:ideas-debounce-timer @runtime)]
+    (js/clearTimeout t)
+    (swap! runtime assoc :ideas-debounce-timer nil)))
+
 (defn- run-sync! [state-atom dispatch!]
-  (let [{:keys [android-mode? storage-mode access-token spreadsheet-id sheet-title entries sheet-row-count]} @state-atom]
+  (let [{:keys [android-mode? storage-mode access-token token-expires-at
+                spreadsheet-id sheet-title entries synced-entries sheet-row-count]} @state-atom]
     (cond
       (and android-mode? (android/available?))
       (do
@@ -77,25 +198,64 @@
         (storage/save-demo-entries! entries)
         (dispatch! [[:sheet/sync-succeeded {}]]))
 
-      (and (= storage-mode :google) access-token spreadsheet-id)
+      (and (= storage-mode :google) spreadsheet-id)
       (if (:sync-in-flight? @runtime)
         (swap! runtime assoc :sync-pending? true)
-        (do
-          (swap! runtime assoc :sync-in-flight? true :sync-pending? false)
-          (dispatch! [[:sheet/sync-started]])
-          (-> (google/save-entries! access-token spreadsheet-id sheet-title entries sheet-row-count)
-              (.then (fn [res]
-                       (swap! runtime assoc :sync-in-flight? false)
-                       (dispatch! [[:sheet/sync-succeeded res]])
-                       (when (:sync-pending? @runtime)
-                         (swap! runtime assoc :sync-pending? false)
-                         (run-sync! state-atom dispatch!))))
-              (.catch (fn [err]
-                        (swap! runtime assoc :sync-in-flight? false :sync-pending? false)
-                        (let [data (ex-data err)]
-                          (dispatch! [[:sheet/sync-failed
-                                       {:message (or (.-message err) "Failed to save to Google Sheets.")
-                                        :unauthorized? (boolean (:unauthorized? data))}]]))))))))))
+        (if (token-expired-or-soon? access-token token-expires-at 30000)
+          ;; Keep edits safely cached in localStorage while attempting silent refresh
+          (do
+            (storage/save-session! {:cached-entries entries})
+            (attempt-silent-refresh!
+             state-atom dispatch!
+             {:on-refreshed (fn [_] (run-sync! state-atom dispatch!))
+              :on-failed (fn []
+                           (dispatch! [[:sheet/sync-failed
+                                        {:message "Session expired — click Re-sign in to sync."
+                                         :unauthorized? true}]]))}))
+          (let [local-at-start entries
+                base-at-start synced-entries]
+            (swap! runtime assoc :sync-in-flight? true :sync-pending? false)
+            (dispatch! [[:sheet/sync-started]])
+            (-> (google/fetch-entries! access-token spreadsheet-id sheet-title)
+                (.then (fn [{remote-entries :entries remote-rc :row-count}]
+                         (let [merged (model/merge-entries base-at-start local-at-start remote-entries)
+                               clear-from (max (or sheet-row-count 0) (or remote-rc 0))]
+                           (-> (google/save-entries! access-token spreadsheet-id sheet-title merged clear-from)
+                               (.then (fn [res]
+                                        (assoc res :merged merged)))))))
+                (.then (fn [{:keys [row-count merged]}]
+                         (let [live-entries (:entries @state-atom)
+                               changed-during-flight? (or (:sync-pending? @runtime)
+                                                          (not= live-entries local-at-start))
+                               next-entries (if changed-during-flight?
+                                              (model/merge-entries local-at-start live-entries merged)
+                                              merged)]
+                           (swap! runtime assoc :sync-in-flight? false :sync-pending? false)
+                           (dispatch! [[:sheet/sync-succeeded
+                                        {:row-count row-count
+                                         :entries next-entries
+                                         :synced-entries merged
+                                         :still-dirty? changed-during-flight?}]])
+                           (when changed-during-flight?
+                             (run-sync! state-atom dispatch!)))))
+                (.catch (fn [err]
+                          (swap! runtime assoc :sync-in-flight? false :sync-pending? false)
+                          (let [data (ex-data err)
+                                unauth? (boolean (:unauthorized? data))
+                                msg (or (.-message err) "Failed to save to Google Sheets.")]
+                            (if unauth?
+                              (do
+                                (storage/save-session! {:cached-entries (:entries @state-atom)})
+                                (attempt-silent-refresh!
+                                 state-atom dispatch!
+                                 {:on-refreshed (fn [_] (run-sync! state-atom dispatch!))
+                                  :on-failed (fn []
+                                               (dispatch! [[:sheet/sync-failed
+                                                            {:message "Session expired — click Re-sign in to sync."
+                                                             :unauthorized? true}]]))}))
+                              (dispatch! [[:sheet/sync-failed
+                                           {:message msg
+                                            :unauthorized? false}]]))))))))))))
 
 (defn- schedule-sync! [state-atom dispatch! {:keys [debounced? immediate?]}]
   (clear-debounce!)
@@ -107,6 +267,93 @@
                  600)]
       (swap! runtime assoc :debounce-timer timer))
     (run-sync! state-atom dispatch!)))
+
+(defn- run-ideas-sync! [state-atom dispatch!]
+  (let [{:keys [android-mode? storage-mode access-token token-expires-at
+                spreadsheet-id ideas-sheet-title ideas synced-ideas ideas-row-count]} @state-atom]
+    (cond
+      (and android-mode? (android/available?))
+      (do
+        (when (= storage-mode :google)
+          (dispatch! [[:sheet/sync-started]]))
+        (android/save-ideas! ideas))
+
+      (= storage-mode :demo)
+      (do
+        (storage/save-demo-ideas! ideas)
+        (dispatch! [[:sheet/ideas-sync-succeeded {}]]))
+
+      (and (= storage-mode :google) spreadsheet-id)
+      (if (:ideas-sync-in-flight? @runtime)
+        (swap! runtime assoc :ideas-sync-pending? true)
+        (if (token-expired-or-soon? access-token token-expires-at 30000)
+          (do
+            (storage/save-session! {:cached-ideas ideas})
+            (attempt-silent-refresh!
+             state-atom dispatch!
+             {:on-refreshed (fn [_] (run-ideas-sync! state-atom dispatch!))
+              :on-failed (fn []
+                           (dispatch! [[:sheet/sync-failed
+                                        {:message "Session expired — click Re-sign in to sync."
+                                         :unauthorized? true
+                                         :target :ideas}]]))}))
+          (let [local-at-start ideas
+                base-at-start synced-ideas]
+            (swap! runtime assoc :ideas-sync-in-flight? true :ideas-sync-pending? false)
+            (dispatch! [[:sheet/sync-started]])
+            (-> (google/fetch-ideas! access-token spreadsheet-id ideas-sheet-title)
+                (.then (fn [{remote-ideas :ideas remote-rc :row-count}]
+                         (let [merged (model/merge-ideas base-at-start local-at-start remote-ideas)
+                               clear-from (max (or ideas-row-count 0) (or remote-rc 0))]
+                           (-> (google/save-ideas! access-token spreadsheet-id ideas-sheet-title merged clear-from)
+                               (.then (fn [res]
+                                        (assoc res :merged merged)))))))
+                (.then (fn [{:keys [row-count merged]}]
+                         (let [live-ideas (:ideas @state-atom)
+                               changed-during-flight? (or (:ideas-sync-pending? @runtime)
+                                                          (not= live-ideas local-at-start))
+                               next-ideas (if changed-during-flight?
+                                            (model/merge-ideas local-at-start live-ideas merged)
+                                            merged)]
+                           (swap! runtime assoc :ideas-sync-in-flight? false :ideas-sync-pending? false)
+                           (dispatch! [[:sheet/ideas-sync-succeeded
+                                        {:row-count row-count
+                                         :ideas next-ideas
+                                         :synced-ideas merged
+                                         :still-dirty? changed-during-flight?}]])
+                           (when changed-during-flight?
+                             (run-ideas-sync! state-atom dispatch!)))))
+                (.catch (fn [err]
+                          (swap! runtime assoc :ideas-sync-in-flight? false :ideas-sync-pending? false)
+                          (let [data (ex-data err)
+                                unauth? (boolean (:unauthorized? data))
+                                msg (or (.-message err) "Failed to save Aspirational ideas to Google Sheets.")]
+                            (if unauth?
+                              (do
+                                (storage/save-session! {:cached-ideas (:ideas @state-atom)})
+                                (attempt-silent-refresh!
+                                 state-atom dispatch!
+                                 {:on-refreshed (fn [_] (run-ideas-sync! state-atom dispatch!))
+                                  :on-failed (fn []
+                                               (dispatch! [[:sheet/sync-failed
+                                                            {:message "Session expired — click Re-sign in to sync."
+                                                             :unauthorized? true
+                                                             :target :ideas}]]))}))
+                              (dispatch! [[:sheet/sync-failed
+                                           {:message msg
+                                            :unauthorized? false
+                                            :target :ideas}]]))))))))))))
+
+(defn- schedule-ideas-sync! [state-atom dispatch! {:keys [debounced? immediate?]}]
+  (clear-ideas-debounce!)
+  (if (and debounced? (not immediate?))
+    (let [timer (js/setTimeout
+                 (fn []
+                   (swap! runtime assoc :ideas-debounce-timer nil)
+                   (run-ideas-sync! state-atom dispatch!))
+                 600)]
+      (swap! runtime assoc :ideas-debounce-timer timer))
+    (run-ideas-sync! state-atom dispatch!)))
 
 (defn execute-effect!
   [state-atom dispatch! [effect-type & args]]
@@ -153,6 +400,7 @@
     :effect/android-sign-out
     (do
       (clear-debounce!)
+      (clear-refresh-timer!)
       (swap! runtime assoc :initial-scroll-done? false :today-node nil)
       (android/sign-out!))
 
@@ -177,19 +425,19 @@
     (let [[{:keys [list-id list-name include-completed?]}] args]
       (android/gtasks-import! list-id list-name include-completed?))
 
+    :effect/schedule-token-refresh
+    (let [[{:keys [expires-at]}] args]
+      (schedule-token-refresh! state-atom dispatch! expires-at))
+
     :effect/google-silent-refresh
-    (let [[{:keys [client-id]}] args]
-      (google/silent-refresh!
-       {:client-id client-id
-        :on-success (fn [token-info]
-                      (dispatch! [[:auth/google-token-received token-info]]))
-        :on-error (fn [_]
-                    (dispatch! [[:auth/silent-refresh-failed]]))}))
+    (let [[{:keys [client-id hint]}] args]
+      (attempt-silent-refresh! state-atom dispatch! {:client-id client-id :hint hint}))
 
     :effect/gtasks-load-lists
-    (let [[{:keys [client-id]}] args]
+    (let [[{:keys [client-id hint]}] args]
       (google/request-tasks-token!
        {:client-id client-id
+        :hint hint
         :on-success (fn [{:keys [access-token]}]
                       (-> (google/fetch-task-lists! access-token)
                           (.then (fn [lists]
@@ -238,9 +486,10 @@
       (android/gcal-import! calendar-id calendar-name range-min-date))
 
     :effect/gcal-load-calendars
-    (let [[{:keys [client-id]}] args]
+    (let [[{:keys [client-id hint]}] args]
       (google/request-calendar-token!
        {:client-id client-id
+        :hint hint
         :on-success (fn [{:keys [access-token]}]
                       (-> (google/fetch-calendar-list! access-token)
                           (.then (fn [calendars]
@@ -264,15 +513,21 @@
 
     :effect/load-demo-entries
     (let [[{:keys [today]}] args
-          entries (storage/load-demo-entries today)]
+          entries (storage/load-demo-entries today)
+          ideas (storage/load-demo-ideas)]
       (swap! runtime assoc :initial-scroll-done? false :today-node nil)
-      (dispatch! [[:demo/entries-loaded entries]]))
+      (dispatch! [[:demo/entries-loaded entries ideas]]))
 
     :effect/google-sign-in
-    (let [[{:keys [client-id prompt]}] args]
+    (let [[{:keys [client-id prompt hint]}] args]
+      (swap! runtime assoc
+             :last-silent-fail-at 0
+             :needs-gesture-refresh? false
+             :gesture-refresh-tried? false)
       (google/sign-in!
        {:client-id client-id
         :prompt prompt
+        :hint hint
         :on-success (fn [token-info]
                       (dispatch! [[:auth/google-token-received token-info]]))
         :on-error (fn [msg]
@@ -281,27 +536,46 @@
     :effect/google-revoke-token
     (let [[token] args]
       (clear-debounce!)
-      (swap! runtime assoc :initial-scroll-done? false :today-node nil)
+      (clear-refresh-timer!)
+      (swap! runtime assoc
+             :initial-scroll-done? false
+             :today-node nil
+             :silent-refresh-in-flight? false
+             :last-silent-fail-at 0
+             :needs-gesture-refresh? false
+             :gesture-refresh-tried? false)
       (google/revoke-token! token))
 
     :effect/load-or-create-sheet
-    (let [[{:keys [access-token spreadsheet-id silent?]}] args]
+    (let [[{:keys [access-token spreadsheet-id user-email silent?]}] args]
       (when (and (not spreadsheet-id) (not silent?))
         (swap! runtime assoc :initial-scroll-done? false :today-node nil))
-      (-> (google/load-or-create-lifestream! access-token spreadsheet-id)
+      (-> (google/load-or-create-lifestream! access-token spreadsheet-id user-email)
           (.then (fn [sheet-data]
                    (dispatch! [[:sheet/loaded (assoc sheet-data :silent? (boolean silent?))]])))
           (.catch (fn [err]
                     (let [data (ex-data err)
+                          unauth? (boolean (:unauthorized? data))
                           msg (or (.-message err) "Could not load Lifestream spreadsheet.")]
                       (if (= (:auth-status @state-atom) :ready)
-                        (dispatch! [[:sheet/sync-failed {:message msg
-                                                         :unauthorized? (boolean (:unauthorized? data))}]])
+                        (if unauth?
+                          (attempt-silent-refresh!
+                           state-atom dispatch!
+                           {:on-failed (fn []
+                                         (dispatch! [[:sheet/sync-failed
+                                                      {:message "Session expired — click Re-sign in to sync."
+                                                       :unauthorized? true}]]))})
+                          (dispatch! [[:sheet/sync-failed {:message msg
+                                                           :unauthorized? false}]]))
                         (dispatch! [[:auth/google-error msg]])))))))
 
     :effect/sync-entries
     (let [[opts] args]
       (schedule-sync! state-atom dispatch! opts))
+
+    :effect/sync-ideas
+    (let [[opts] args]
+      (schedule-ideas-sync! state-atom dispatch! opts))
 
     :effect/focus-end
     (let [[node] args]
@@ -327,4 +601,7 @@
 (defn flush-pending-sync! [state-atom dispatch!]
   (when (or (:debounce-timer @runtime) (:dirty? @state-atom))
     (clear-debounce!)
-    (run-sync! state-atom dispatch!)))
+    (run-sync! state-atom dispatch!))
+  (when (or (:ideas-debounce-timer @runtime) (:ideas-dirty? @state-atom))
+    (clear-ideas-debounce!)
+    (run-ideas-sync! state-atom dispatch!)))

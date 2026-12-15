@@ -27,12 +27,12 @@ class SyncWorker(
         val token = GoogleAuthManager.getAccessTokenSilently(applicationContext)
             ?: return Result.success()
 
-        val direction = inputData.getString(KEY_DIRECTION) ?: DIR_PULL
         return try {
-            when (direction) {
-                DIR_PUSH -> repo.pushToGoogle(token, repo.loadCachedEntries())
-                else -> repo.loadFromGoogle(token)
-            }
+            // Both DIR_PUSH and DIR_PULL run 3-way merge-aware sync under the shared Mutex:
+            // - Pending local changes (e.g. widget/notification task completion) are merged with
+            //   remote changes before writing so desktop edits are never overwritten.
+            // - Clean pulls fetch fresh remote updates and refresh cache, widgets, and notifications.
+            repo.syncAllWithGoogle(token, broadcastIfChanged = true)
             Result.success()
         } catch (_: Exception) {
             Result.retry()

@@ -1,5 +1,6 @@
 (ns lifestream.model
-  (:require [clojure.string :as str]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [lifestream.dates :as dates]))
 
 (def entry-types [:event :observation :task])
@@ -8,6 +9,41 @@
   {:event "Event"
    :observation "Observation"
    :task "Task"})
+
+(def idea-sizes [:small :medium :large :xl])
+
+(def idea-size-labels
+  {:small "Small"
+   :medium "Medium"
+   :large "Large"
+   :xl "XL"})
+
+(def idea-size-short-labels
+  {:small "S"
+   :medium "M"
+   :large "L"
+   :xl "XL"})
+
+(def idea-size-wire
+  {:small "small"
+   :medium "medium"
+   :large "large"
+   :xl "XL"})
+
+(defn normalize-idea-size [s]
+  (let [v (cond
+            (keyword? s) (str/lower-case (name s))
+            (string? s) (str/lower-case (str/trim s))
+            :else "")]
+    (case v
+      ("s" "small") :small
+      ("m" "medium" "med") :medium
+      ("l" "large" "lg") :large
+      ("xl" "x-large" "xlarge" "extra-large" "extra large") :xl
+      :medium)))
+
+(def ideas-sheet-headers
+  ["text" "size" "tags" "order" "id" "created_at" "updated_at"])
 
 (def tag-color-palette
   [:blue :emerald :amber :rose :purple :teal :orange :slate])
@@ -465,25 +501,27 @@
 
 (defn sorted-tags-by-mru
   "Returns a vector of unique tags sorted by most-recently-used timestamp descending, then alphabetically."
-  [entries tag-mru]
-  (let [from-entries (reduce
-                      (fn [acc e]
-                        (let [ts (or (:updated-at e) (:created-at e) "")]
-                          (reduce (fn [m tag]
-                                    (update m tag (fn [prev]
-                                                    (if (and prev (pos? (compare prev ts))) prev ts))))
-                                  acc
-                                  (:tags e))))
-                      {}
-                      entries)
-        merged (merge-with (fn [a b] (if (pos? (compare (or a "") (or b ""))) a b))
-                           from-entries
-                           (or tag-mru {}))]
-    (->> merged
-         (sort (fn [[t1 ts1] [t2 ts2]]
-                 (let [c (compare (or ts2 "") (or ts1 ""))]
-                   (if (zero? c) (compare t1 t2) c))))
-         (mapv first))))
+  ([entries tag-mru] (sorted-tags-by-mru entries tag-mru nil))
+  ([entries tag-mru ideas]
+   (let [all-items (concat entries ideas)
+         from-entries (reduce
+                       (fn [acc e]
+                         (let [ts (or (:updated-at e) (:created-at e) "")]
+                           (reduce (fn [m tag]
+                                     (update m tag (fn [prev]
+                                                     (if (and prev (pos? (compare prev ts))) prev ts))))
+                                   acc
+                                   (:tags e))))
+                       {}
+                       all-items)
+         merged (merge-with (fn [a b] (if (pos? (compare (or a "") (or b ""))) a b))
+                            from-entries
+                            (or tag-mru {}))]
+     (->> merged
+          (sort (fn [[t1 ts1] [t2 ts2]]
+                  (let [c (compare (or ts2 "") (or ts1 ""))]
+                    (if (zero? c) (compare t1 t2) c))))
+          (mapv first)))))
 
 (defn matches-tag-filter? [entry active-tags]
   (if (empty? active-tags)
@@ -511,6 +549,20 @@
                           (true? (:completed e)))))
                  entries)))
 
+(defn read-only?
+  "Returns true when in Google Sheet mode and not currently connected to the Google Sheet
+   (e.g. session expired, sync error, offline, or spreadsheet not yet loaded).
+   Demo mode remains locally editable."
+  [state]
+  (and (= (:storage-mode state) :google)
+       (or (not= (:auth-status state) :ready)
+           (nil? (:spreadsheet-id state))
+           (true? (:token-expired? state))
+           (= (:sync-status state) :error)
+           (true? (:offline? state))
+           (and (not (:android-mode? state))
+                (str/blank? (or (:access-token state) ""))))))
+
 (defn toggle-task-completion
   "Toggles completion on a task for `display-date` (per-occurrence for recurring tasks)."
   ([entries id display-date] (toggle-task-completion entries id display-date (dates/now-iso)))
@@ -528,6 +580,25 @@
                              (conj (:completed-dates e) d))]
             (assoc e :completed-dates next-dates :updated-at now))
           (assoc e :completed (not (:completed e)) :updated-at now)))))))
+
+(defn complete-and-end-recurring-task
+  "Checks off a recurring task on `display-date` and ends its recurrence on that date
+   so all future occurrences are removed while preserving all past occurrences and
+   completion history."
+  ([entries id display-date] (complete-and-end-recurring-task entries id display-date (dates/now-iso)))
+  ([entries id display-date now]
+   (update-entry-by-id
+    entries id
+    (fn [e]
+      (if-not (recurring-task? e)
+        e
+        (let [d (or (dates/normalize-date display-date) (:date e))
+              next-dates (conj (or (:completed-dates e) #{}) d)
+              ended-rec (dates/with-recurrence-until (:recurrence e) d)]
+          (assoc e
+                 :recurrence ended-rec
+                 :completed-dates next-dates
+                 :updated-at now)))))))
 
 (defn build-feed-days
   "Builds the ordered chronological list of day models for the vertical schedule feed
@@ -1534,3 +1605,357 @@
                    :tags ["health"]
                    :text "Annual physical checkup"
                    :created-at now})])))
+
+;; --- Aspirational Project Ideas (Separate Sheet Tab, Dateless, Manually Ordered, Sized) ---
+
+(defn make-idea
+  [{:keys [id text size tags order created-at updated-at]}]
+  (let [now (or created-at (dates/now-iso))]
+    {:id (if (and (string? id) (not (str/blank? id))) id (str "idea-" (new-id)))
+     :text (if (string? text) text "")
+     :size (normalize-idea-size size)
+     :tags (normalize-tags tags)
+     :order (parse-order order)
+     :created-at now
+     :updated-at (or updated-at now)}))
+
+(defn idea-sort-key [idea]
+  [(or (:order idea) 0.0)
+   (or (:created-at idea) "")
+   (or (:id idea) "")])
+
+(defn sort-ideas [ideas]
+  (vec (sort-by idea-sort-key ideas)))
+
+(defn next-idea-order [ideas]
+  (if (empty? ideas)
+    0.0
+    (inc (apply max (map #(or (:order %) 0.0) ideas)))))
+
+(defn find-idea [ideas id]
+  (some #(when (= (:id %) id) %) ideas))
+
+(defn update-idea-by-id [ideas id f]
+  (mapv (fn [item] (if (= (:id item) id) (f item) item)) ideas))
+
+(defn remove-idea-by-id [ideas id]
+  (vec (remove #(= (:id %) id) ideas)))
+
+(defn- apply-ideas-order [ordered-ideas now]
+  (vec
+   (map-indexed
+    (fn [idx item]
+      (let [new-ord (double idx)]
+        (if (== new-ord (or (:order item) 0.0))
+          item
+          (assoc item :order new-ord :updated-at now))))
+    ordered-ideas)))
+
+(defn reorder-idea-to-target
+  "Moves `dragged-id` to `target-id`'s position in the manually ordered aspirational list."
+  ([ideas dragged-id target-id] (reorder-idea-to-target ideas dragged-id target-id (dates/now-iso)))
+  ([ideas dragged-id target-id now]
+   (let [sorted (sort-ideas ideas)
+         dragged (find-idea sorted dragged-id)
+         target (find-idea sorted target-id)]
+     (if (and dragged target (not= dragged-id target-id))
+       (let [without-dragged (vec (remove #(= (:id %) dragged-id) sorted))
+             target-idx (first (keep-indexed (fn [i item] (when (= (:id item) target-id) i)) sorted))
+             clamped-idx (min (max 0 (or target-idx 0)) (count without-dragged))
+             reordered (vec (concat (subvec without-dragged 0 clamped-idx)
+                                    [dragged]
+                                    (subvec without-dragged clamped-idx)))]
+         (apply-ideas-order reordered now))
+       sorted))))
+
+(defn reorder-idea-direction
+  "Moves aspirational idea `idea-id` :up or :down by one position."
+  ([ideas idea-id direction] (reorder-idea-direction ideas idea-id direction (dates/now-iso)))
+  ([ideas idea-id direction now]
+   (let [sorted (sort-ideas ideas)
+         idx (first (keep-indexed (fn [i item] (when (= (:id item) idea-id) i)) sorted))
+         swap-idx (case direction
+                    :up (when (and idx (> idx 0)) (dec idx))
+                    :down (when (and idx (< idx (dec (count sorted)))) (inc idx))
+                    nil)]
+     (if (nil? swap-idx)
+       sorted
+       (reorder-idea-to-target sorted idea-id (:id (nth sorted swap-idx)) now)))))
+
+(defn insert-idea-at-target
+  "Inserts a new `idea` at `target-id`'s position (or appends at end if `target-id` is nil/not found)."
+  ([ideas idea target-id] (insert-idea-at-target ideas idea target-id (dates/now-iso)))
+  ([ideas idea target-id now]
+   (let [sorted (sort-ideas ideas)
+         target-idx (when target-id
+                      (first (keep-indexed (fn [i item] (when (= (:id item) target-id) i)) sorted)))]
+     (if (some? target-idx)
+       (let [reordered (vec (concat (subvec sorted 0 target-idx)
+                                    [idea]
+                                    (subvec sorted target-idx)))]
+         (apply-ideas-order reordered now))
+       (sort-ideas (conj sorted (assoc idea :order (next-idea-order sorted))))))))
+
+(defn entry->idea
+  "Converts a main-stream entry into a dateless aspirational idea (preserving text and tags)."
+  ([entry next-order] (entry->idea entry next-order (dates/now-iso)))
+  ([entry next-order now]
+   (make-idea {:text (:text entry)
+               :size :medium
+               :tags (:tags entry)
+               :order next-order
+               :created-at (or (:created-at entry) now)
+               :updated-at now})))
+
+(defn idea->entry
+  "Converts an aspirational idea into a main-stream task scheduled on `target-date`."
+  ([idea target-date next-order] (idea->entry idea target-date next-order (dates/now-iso)))
+  ([idea target-date next-order now]
+   (make-entry {:type :task
+                :date target-date
+                :order next-order
+                :text (:text idea)
+                :completed false
+                :tags (:tags idea)
+                :created-at (or (:created-at idea) now)
+                :updated-at now})))
+
+(defn visible-ideas [ideas {:keys [active-tags]}]
+  (vec (filter #(matches-tag-filter? % active-tags) (sort-ideas ideas))))
+
+(defn idea->row [idea]
+  [(or (:text idea) "")
+   (get idea-size-wire (normalize-idea-size (:size idea)) "medium")
+   (format-tags (:tags idea))
+   (format-order-cell (:order idea))
+   (str (:id idea))
+   (or (:created-at idea) "")
+   (or (:updated-at idea) "")])
+
+(defn ideas->rows
+  "Converts aspirational ideas into a 2D vector of strings with the canonical header row first."
+  [ideas]
+  (into [ideas-sheet-headers]
+        (map idea->row (sort-ideas ideas))))
+
+(defn ideas-header-row? [row]
+  (when (sequential? row)
+    (let [names (set (keep normalize-header-name row))]
+      (and (contains? names "text")
+           (or (contains? names "size") (contains? names "order"))))))
+
+(defn row->idea
+  ([row] (row->idea row 0 (build-header-index ideas-sheet-headers)))
+  ([row row-idx] (row->idea row row-idx (build-header-index ideas-sheet-headers)))
+  ([row row-idx header-idx]
+   (when (sequential? row)
+     (let [get-col (fn [col-name]
+                     (if-let [i (get header-idx col-name)]
+                       (if (< i (count row)) (str (or (nth row i) "")) "")
+                       ""))
+           id (str/trim (get-col "id"))
+           text-str (get-col "text")
+           size-str (str/trim (get-col "size"))
+           tags-str (get-col "tags")
+           order-str (str/trim (get-col "order"))
+           created-str (str/trim (get-col "created_at"))
+           updated-str (str/trim (get-col "updated_at"))]
+       (when (not (and (str/blank? id) (str/blank? text-str) (str/blank? size-str)))
+         (let [now (dates/now-iso)]
+           {:id (if (str/blank? id) (str "idea-row-" row-idx "-" (new-id)) id)
+            :text text-str
+            :size (normalize-idea-size size-str)
+            :tags (normalize-tags tags-str)
+            :order (if (str/blank? order-str) (double row-idx) (parse-order order-str))
+            :created-at (if (str/blank? created-str) now created-str)
+            :updated-at (if (str/blank? updated-str) (if (str/blank? created-str) now created-str) updated-str)}))))))
+
+(defn rows->ideas
+  "Parses spreadsheet rows from the Aspirational tab into sorted idea maps."
+  [rows]
+  (if (empty? rows)
+    []
+    (let [first-row (first rows)
+          has-header? (ideas-header-row? first-row)
+          header-idx (if has-header?
+                       (build-header-index first-row)
+                       (build-header-index ideas-sheet-headers))
+          data-rows (if has-header? (rest rows) rows)]
+      (->> data-rows
+           (map-indexed (fn [idx r] (row->idea r idx header-idx)))
+           (filter some?)
+           sort-ideas))))
+
+(defn sample-demo-ideas
+  "Sample aspirational project ideas spanning all four sizes (Small, Medium, Large, XL)."
+  []
+  (let [now (dates/now-iso)]
+    (sort-ideas
+     [(make-idea {:id "demo-idea-xl"
+                  :text "Build a cedar-strip kayak from scratch in the garage"
+                  :size :xl
+                  :tags ["craft" "outdoors"]
+                  :order 0
+                  :created-at now})
+      (make-idea {:id "demo-idea-large"
+                  :text "Design and publish an interactive personal atlas of favorite hikes"
+                  :size :large
+                  :tags ["outdoors" "creative"]
+                  :order 1
+                  :created-at now})
+      (make-idea {:id "demo-idea-med"
+                  :text "Learn to roast espresso beans at home and dial in a house blend"
+                  :size :medium
+                  :tags ["cooking"]
+                  :order 2
+                  :created-at now})
+      (make-idea {:id "demo-idea-small"
+                  :text "Organize old film scans into a printed year-in-review zine"
+                  :size :small
+                  :tags ["creative"]
+                  :order 3
+                  :created-at now})])))
+
+;; --- Multi-Device 3-Way Sync Merge (Entries & Aspirational Ideas) ---
+
+(defn- entry-content-signature [e]
+  [(:type e)
+   (:date e)
+   (or (:time e) "")
+   (double (or (:order e) 0.0))
+   (or (:text e) "")
+   (boolean (:completed e))
+   (vec (or (:tags e) []))
+   (or (:recurrence e) "")
+   (set (or (:completed-dates e) #{}))])
+
+(defn- entry-same-content? [a b]
+  (and (some? a)
+       (some? b)
+       (= (entry-content-signature a)
+          (entry-content-signature b))))
+
+(defn- merge-completed-dates-3way [base-dates local-dates remote-dates]
+  (let [b (set (or base-dates #{}))
+        l (set (or local-dates #{}))
+        r (set (or remote-dates #{}))
+        added-l (set/difference l b)
+        added-r (set/difference r b)
+        removed-l (set/difference b l)
+        removed-r (set/difference b r)]
+    (-> (set/union b added-l added-r)
+        (set/difference (set/difference removed-l added-r))
+        (set/difference (set/difference removed-r added-l)))))
+
+(defn- newer-timestamp?
+  "Returns true if ISO timestamp `a` is >= `b`."
+  [a b]
+  (>= (compare (or a "") (or b "")) 0))
+
+(defn merge-entries
+  "3-way merges `local` and `remote` entry lists relative to last-synced `base`.
+   - Unchanged local items automatically pick up remote edits (e.g. tasks checked off on desktop).
+   - Unchanged remote items keep local edits.
+   - Creations on either side are preserved; deletions on either side are respected unless the other side modified the item.
+   - Concurrent edits to the same entry resolve scalar fields by latest :updated-at while 3-way merging recurring :completed-dates."
+  [base local remote]
+  (let [base-by-id (into {} (map (juxt :id identity)) (or base []))
+        local-by-id (into {} (map (juxt :id identity)) (or local []))
+        remote-by-id (into {} (map (juxt :id identity)) (or remote []))
+        all-ids (set/union (set (keys local-by-id)) (set (keys remote-by-id)))]
+    (sort-entries
+     (keep
+      (fn [id]
+        (let [b (get base-by-id id)
+              l (get local-by-id id)
+              r (get remote-by-id id)]
+          (cond
+            (and l r)
+            (cond
+              (entry-same-content? l r)
+              (if (newer-timestamp? (:updated-at l) (:updated-at r)) l r)
+
+              (and b (entry-same-content? l b))
+              r
+
+              (and b (entry-same-content? r b))
+              l
+
+              :else
+              (let [winner (if (newer-timestamp? (:updated-at l) (:updated-at r)) l r)]
+                (if (and (recurring-task? winner)
+                         (recurring-task? l)
+                         (recurring-task? r)
+                         (some? b))
+                  (assoc winner
+                         :completed-dates
+                         (merge-completed-dates-3way (:completed-dates b)
+                                                     (:completed-dates l)
+                                                     (:completed-dates r)))
+                  winner)))
+
+            (some? l)
+            (if (and b (entry-same-content? l b))
+              nil
+              l)
+
+            (some? r)
+            (if (and b (entry-same-content? r b))
+              nil
+              r)
+
+            :else nil)))
+      all-ids))))
+
+(defn- idea-content-signature [idea]
+  [(or (:text idea) "")
+   (normalize-idea-size (:size idea))
+   (vec (or (:tags idea) []))
+   (double (or (:order idea) 0.0))])
+
+(defn- idea-same-content? [a b]
+  (and (some? a)
+       (some? b)
+       (= (idea-content-signature a)
+          (idea-content-signature b))))
+
+(defn merge-ideas
+  "3-way merges `local` and `remote` aspirational idea lists relative to last-synced `base`."
+  [base local remote]
+  (let [base-by-id (into {} (map (juxt :id identity)) (or base []))
+        local-by-id (into {} (map (juxt :id identity)) (or local []))
+        remote-by-id (into {} (map (juxt :id identity)) (or remote []))
+        all-ids (set/union (set (keys local-by-id)) (set (keys remote-by-id)))]
+    (sort-ideas
+     (keep
+      (fn [id]
+        (let [b (get base-by-id id)
+              l (get local-by-id id)
+              r (get remote-by-id id)]
+          (cond
+            (and l r)
+            (cond
+              (idea-same-content? l r)
+              (if (newer-timestamp? (:updated-at l) (:updated-at r)) l r)
+
+              (and b (idea-same-content? l b))
+              r
+
+              (and b (idea-same-content? r b))
+              l
+
+              :else
+              (if (newer-timestamp? (:updated-at l) (:updated-at r)) l r))
+
+            (some? l)
+            (if (and b (idea-same-content? l b))
+              nil
+              l)
+
+            (some? r)
+            (if (and b (idea-same-content? r b))
+              nil
+              r)
+
+            :else nil)))
+      all-ids))))

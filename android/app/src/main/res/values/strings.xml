@@ -4,6 +4,10 @@
     <string name="widget_name">Lifestream Schedule</string>
     <string name="widget_description">Scrollable schedule feed of your upcoming events, tasks, and observations.</string>
     <string name="widget_empty">No upcoming entries. Tap + to add one.</string>
+    <string name="aspirational_widget_name">Lifestream Aspirational</string>
+    <string name="aspirational_widget_title">Aspirational</string>
+    <string name="aspirational_widget_description">Manually ordered list of aspirational project ideas styled by size (S, M, L, XL).</string>
+    <string name="aspirational_widget_empty">No aspirational ideas yet. Tap + to add one.</string>
     <string name="settings_title">Notification &amp; Sync Settings</string>
     <string name="save">Save</string>
     <string name="cancel">Cancel</string>

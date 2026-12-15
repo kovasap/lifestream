@@ -31,6 +31,7 @@ import com.lifestream.app.data.Entry
 import com.lifestream.app.data.GoogleApiException
 import com.lifestream.app.data.GoogleAuthManager
 import com.lifestream.app.data.GoogleSheetsClient
+import com.lifestream.app.data.Idea
 import com.lifestream.app.data.LifestreamRepository
 import com.lifestream.app.data.ResolutionOutcome
 import com.lifestream.app.notifications.NotificationReceiver
@@ -49,8 +50,16 @@ class MainActivity : AppCompatActivity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private var webReady = false
+    private var lastResumeSyncAt = 0L
+    private var entriesSyncInFlight = false
+    private var entriesSyncPending = false
+    private var ideasSyncInFlight = false
+    private var ideasSyncPending = false
     private var pendingSelectEntryId: String? = null
     private var pendingOpenComposer = false
+    private var pendingOpenIdeas = false
+    private var pendingSelectIdeaId: String? = null
+    private var pendingOpenIdeaComposer = false
     private var cachedTasksToken: String? = null
     private var cachedCalendarToken: String? = null
 
@@ -194,16 +203,19 @@ class MainActivity : AppCompatActivity() {
         if (webReady) {
             pushStateToWeb(scrollToToday = false)
         }
-        // Continuously keep Google Sheet fresh when returning to the app
-        if (repo.storageMode == "google" &&
-            System.currentTimeMillis() - repo.lastSyncMillis > 60_000L
-        ) {
+        // Always pull/merge fresh Google Sheet changes when returning to the app
+        // (with a tiny 2s debounce to avoid double-syncing during cold start).
+        val nowMs = System.currentTimeMillis()
+        if (repo.storageMode == "google" && nowMs - lastResumeSyncAt > 2_000L) {
+            lastResumeSyncAt = nowMs
             scope.launch {
                 val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
                 if (token != null) {
                     try {
-                        withContext(Dispatchers.IO) { repo.loadFromGoogle(token) }
-                        if (webReady) pushStateToWeb(scrollToToday = false)
+                        withContext(Dispatchers.IO) {
+                            repo.syncAllWithGoogle(token, broadcastIfChanged = false)
+                        }
+                        if (webReady) pushStateToWeb(syncStatus = "synced", scrollToToday = false)
                     } catch (_: Exception) {
                         // Ignore transient offline refresh failure on resume
                     }
@@ -244,18 +256,47 @@ class MainActivity : AppCompatActivity() {
         if (intent.getBooleanExtra(EXTRA_OPEN_COMPOSER, false)) {
             pendingOpenComposer = true
         }
+        val selectIdeaId = intent.getStringExtra(EXTRA_SELECT_IDEA_ID)
+        if (!selectIdeaId.isNullOrBlank()) {
+            pendingSelectIdeaId = selectIdeaId
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_IDEA_COMPOSER, false)) {
+            pendingOpenIdeaComposer = true
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_IDEAS, false)) {
+            pendingOpenIdeas = true
+        }
     }
 
     private fun flushPendingDeepLinks() {
         if (repo.storageMode == null) return
         val entryId = pendingSelectEntryId
-        if (!entryId.isNullOrBlank()) {
-            pendingSelectEntryId = null
-            val quoted = JSONObject.quote(entryId)
-            webView.evaluateJavascript("window.lifestreamBridge && window.lifestreamBridge.selectEntry($quoted);", null)
-        } else if (pendingOpenComposer) {
-            pendingOpenComposer = false
-            webView.evaluateJavascript("window.lifestreamBridge && window.lifestreamBridge.openComposer('', 'observation');", null)
+        val ideaId = pendingSelectIdeaId
+        when {
+            !ideaId.isNullOrBlank() -> {
+                pendingSelectIdeaId = null
+                pendingOpenIdeas = false
+                val quoted = JSONObject.quote(ideaId)
+                webView.evaluateJavascript("window.lifestreamBridge && window.lifestreamBridge.selectIdea($quoted);", null)
+            }
+            pendingOpenIdeaComposer -> {
+                pendingOpenIdeaComposer = false
+                pendingOpenIdeas = false
+                webView.evaluateJavascript("window.lifestreamBridge && window.lifestreamBridge.openIdeaComposer();", null)
+            }
+            pendingOpenIdeas -> {
+                pendingOpenIdeas = false
+                webView.evaluateJavascript("window.lifestreamBridge && window.lifestreamBridge.openIdeas();", null)
+            }
+            !entryId.isNullOrBlank() -> {
+                pendingSelectEntryId = null
+                val quoted = JSONObject.quote(entryId)
+                webView.evaluateJavascript("window.lifestreamBridge && window.lifestreamBridge.selectEntry($quoted);", null)
+            }
+            pendingOpenComposer -> {
+                pendingOpenComposer = false
+                webView.evaluateJavascript("window.lifestreamBridge && window.lifestreamBridge.openComposer('', 'observation');", null)
+            }
         }
     }
 
@@ -282,6 +323,25 @@ class MainActivity : AppCompatActivity() {
             syncError = syncError,
             authError = authError,
             scrollToToday = scrollToToday
+        )
+        val quoted = JSONObject.quote(json)
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.lifestreamBridge && window.lifestreamBridge.receiveState($quoted);",
+                null
+            )
+        }
+    }
+
+    private fun pushStatusToWeb(
+        syncStatus: String = "synced",
+        syncError: String? = null,
+        authError: String? = null
+    ) {
+        val json = repo.buildBridgeStatusJson(
+            syncStatus = syncStatus,
+            syncError = syncError,
+            authError = authError
         )
         val quoted = JSONObject.quote(json)
         runOnUiThread {
@@ -338,8 +398,9 @@ class MainActivity : AppCompatActivity() {
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    repo.loadFromGoogle(accessToken)
+                    repo.loadFromGoogle(accessToken, broadcast = false)
                 }
+                lastResumeSyncAt = System.currentTimeMillis()
                 pushStateToWeb(authStatusOverride = "ready", syncStatus = "synced", scrollToToday = true)
                 flushPendingDeepLinks()
             } catch (e: Exception) {
@@ -353,22 +414,92 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun syncEntriesToGoogle(entries: List<Entry>) {
+    private fun syncEntriesToGoogle() {
+        if (entriesSyncInFlight) {
+            entriesSyncPending = true
+            return
+        }
+        entriesSyncInFlight = true
+        entriesSyncPending = false
         scope.launch {
             try {
                 val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
                 if (token == null) {
-                    pushStateToWeb(syncStatus = "error", syncError = "Session expired — please sign in again.")
+                    entriesSyncInFlight = false
+                    entriesSyncPending = false
+                    pushStatusToWeb(syncStatus = "error", syncError = "Session expired — please sign in again.")
                     return@launch
                 }
-                withContext(Dispatchers.IO) {
-                    repo.pushToGoogle(token, entries)
+                val mergedChanged = withContext(Dispatchers.IO) {
+                    repo.syncEntriesWithGoogle(token, broadcastIfChanged = false)
                 }
-                pushStateToWeb(syncStatus = "synced")
+                val needsAnotherPass = entriesSyncPending || repo.entriesDirty
+                entriesSyncInFlight = false
+                entriesSyncPending = false
+                if (mergedChanged) {
+                    pushStateToWeb(
+                        syncStatus = if (needsAnotherPass) "saving" else "synced",
+                        scrollToToday = false
+                    )
+                } else if (!needsAnotherPass) {
+                    pushStatusToWeb(syncStatus = "synced")
+                }
+                if (needsAnotherPass) {
+                    syncEntriesToGoogle()
+                }
             } catch (e: GoogleApiException) {
-                pushStateToWeb(syncStatus = "error", syncError = e.message)
+                entriesSyncInFlight = false
+                entriesSyncPending = false
+                pushStatusToWeb(syncStatus = "error", syncError = e.message)
             } catch (e: Exception) {
-                pushStateToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save to Google Sheets.")
+                entriesSyncInFlight = false
+                entriesSyncPending = false
+                pushStatusToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save to Google Sheets.")
+            }
+        }
+    }
+
+    private fun syncIdeasToGoogle() {
+        if (ideasSyncInFlight) {
+            ideasSyncPending = true
+            return
+        }
+        ideasSyncInFlight = true
+        ideasSyncPending = false
+        scope.launch {
+            try {
+                val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
+                if (token == null) {
+                    ideasSyncInFlight = false
+                    ideasSyncPending = false
+                    pushStatusToWeb(syncStatus = "error", syncError = "Session expired — please sign in again.")
+                    return@launch
+                }
+                val mergedChanged = withContext(Dispatchers.IO) {
+                    repo.syncIdeasWithGoogle(token, broadcastIfChanged = false)
+                }
+                val needsAnotherPass = ideasSyncPending || repo.ideasDirty
+                ideasSyncInFlight = false
+                ideasSyncPending = false
+                if (mergedChanged) {
+                    pushStateToWeb(
+                        syncStatus = if (needsAnotherPass) "saving" else "synced",
+                        scrollToToday = false
+                    )
+                } else if (!needsAnotherPass) {
+                    pushStatusToWeb(syncStatus = "synced")
+                }
+                if (needsAnotherPass) {
+                    syncIdeasToGoogle()
+                }
+            } catch (e: GoogleApiException) {
+                ideasSyncInFlight = false
+                ideasSyncPending = false
+                pushStatusToWeb(syncStatus = "error", syncError = e.message)
+            } catch (e: Exception) {
+                ideasSyncInFlight = false
+                ideasSyncPending = false
+                pushStatusToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save Aspirational ideas to Google Sheets.")
             }
         }
     }
@@ -428,11 +559,28 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 return
             }
-            repo.saveCachedEntries(parsed)
-            if (repo.storageMode == "google") {
-                runOnUiThread { syncEntriesToGoogle(parsed) }
+            val isGoogle = repo.storageMode == "google"
+            repo.saveCachedEntries(parsed, markDirty = isGoogle, broadcast = false)
+            if (isGoogle) {
+                runOnUiThread { syncEntriesToGoogle() }
             } else {
-                pushStateToWeb(syncStatus = "synced")
+                pushStatusToWeb(syncStatus = "synced")
+            }
+        }
+
+        @JavascriptInterface
+        fun saveIdeas(ideasJson: String) {
+            val parsed = try {
+                Idea.listFromJson(ideasJson)
+            } catch (_: Exception) {
+                return
+            }
+            val isGoogle = repo.storageMode == "google"
+            repo.saveCachedIdeas(parsed, markDirty = isGoogle, broadcast = false)
+            if (isGoogle) {
+                runOnUiThread { syncIdeasToGoogle() }
+            } else {
+                pushStatusToWeb(syncStatus = "synced")
             }
         }
 
@@ -632,5 +780,8 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_SELECT_ENTRY_ID = "select_entry_id"
         const val EXTRA_OPEN_COMPOSER = "open_composer"
+        const val EXTRA_OPEN_IDEAS = "open_ideas"
+        const val EXTRA_SELECT_IDEA_ID = "select_idea_id"
+        const val EXTRA_OPEN_IDEA_COMPOSER = "open_idea_composer"
     }
 }

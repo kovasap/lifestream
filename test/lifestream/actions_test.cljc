@@ -255,7 +255,8 @@
                                                               {:access-token "tok123"
                                                                :email "user@example.com"}])]
         (is (= :loading-sheet (:auth-status s3)))
-        (is (some #(= [:effect/load-or-create-sheet {:access-token "tok123"}] %) eff3))
+        (is (some #(= [:effect/load-or-create-sheet {:access-token "tok123"
+                                                     :user-email "user@example.com"}] %) eff3))
         (let [{s4 :state eff4 :effects} (actions/plan-action s3 [:sheet/loaded
                                                                 {:spreadsheet-id "sheet-1"
                                                                  :sheet-title "Entries"
@@ -266,3 +267,212 @@
           (is (= "sheet-1" (:spreadsheet-id s4)))
           (is (some? (:toast s4)))
           (is (some #(= [:effect/scroll-to-today {:behavior "auto"}] %) eff4)))))))
+
+(deftest day-rollover-and-proactive-token-refresh-test
+  (testing "day rollover updates :today, scrolls to today when idle, and refreshes Google Sheet"
+    (let [s0 (assoc (actions/initial-state {:today "2026-12-09" :client-id "cid-1"})
+                    :storage-mode :google
+                    :auth-status :ready
+                    :access-token "tok"
+                    :token-expired? false
+                    :user-email "user@example.com"
+                    :spreadsheet-id "sheet-1")
+          ;; Same day is a no-op
+          {s-same :state eff-same :effects} (actions/plan-action s0 [:system/check-day-rollover "2026-12-09"])
+          ;; Next morning after sleep updates :today, scrolls, and refreshes
+          {s-next :state eff-next :effects} (actions/plan-action s0 [:system/check-day-rollover "2026-12-10"])
+          ;; While editing, updates :today without stealing scroll position
+          {s-edit :state eff-edit :effects} (actions/plan-action (assoc s0 :editing-id "e1")
+                                                                 [:system/check-day-rollover "2026-12-10"])]
+      (is (= s0 s-same))
+      (is (empty? eff-same))
+      (is (= "2026-12-10" (:today s-next)))
+      (is (some #(= [:effect/scroll-to-today {:behavior "smooth"}] %) eff-next))
+      (is (some #(= :effect/load-or-create-sheet (first %)) eff-next))
+      (is (= "2026-12-10" (:today s-edit)))
+      (is (not (some #(= :effect/scroll-to-today (first %)) eff-edit)))))
+
+  (testing "token refresh uses email hint, schedules next refresh, and ignores early proactive failure"
+    (let [s0 (actions/initial-state {:today "2026-12-09" :client-id "cid-1"})
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:auth/restore-session
+                                                             {:storage-mode :google
+                                                              :access-token "tok"
+                                                              :expires-at 9999999999999
+                                                              :token-valid? true
+                                                              :user-email "user@example.com"
+                                                              :spreadsheet-id "sheet-1"
+                                                              :sheet-title "Entries"
+                                                              :cached-entries []}])
+          {s-still :state} (actions/plan-action s1 [:auth/silent-refresh-failed {:token-still-valid? true :popup-blocked? true}])
+          {s-exp :state} (actions/plan-action s1 [:auth/silent-refresh-failed {:token-still-valid? false}])
+          {s-blocked :state} (actions/plan-action s1 [:auth/silent-refresh-failed {:token-still-valid? false :popup-blocked? true}])
+          {s-loading-blocked :state} (actions/plan-action (assoc s0 :storage-mode :google :auth-status :loading-sheet)
+                                                          [:auth/silent-refresh-failed {:token-still-valid? false :popup-blocked? true}])
+          {eff-reauth :effects} (actions/plan-action s-exp [:auth/reauthorize-google])
+          {eff-refresh :effects} (actions/plan-action s1 [:auth/token-refresh-needed])
+          {s-skip :state eff-skip :effects} (actions/plan-action s-blocked [:auth/google-token-received
+                                                                            {:access-token "tok-2"
+                                                                             :expires-at 9999999999999
+                                                                             :silent? true
+                                                                             :skip-reload? true}])]
+      (is (= "user@example.com" (:user-email s1)))
+      (is (some #(= [:effect/schedule-token-refresh {:expires-at 9999999999999}] %) eff1))
+      ;; Proactive refresh failing while token is still valid does NOT mark expired
+      (is (false? (:token-expired? s-still)))
+      (is (false? (:auth-popup-blocked? s-still)))
+      ;; Failing when token is expired marks expired and sets error
+      (is (true? (:token-expired? s-exp)))
+      (is (false? (:auth-popup-blocked? s-exp)))
+      (is (= :error (:sync-status s-exp)))
+      ;; Popup-blocked silent refresh sets :auth-popup-blocked? so banner prompts click-anywhere reconnect
+      (is (true? (:token-expired? s-blocked)))
+      (is (true? (:auth-popup-blocked? s-blocked)))
+      ;; Popup-blocked silent refresh before initial load falls back to :signed-out instead of hanging on :loading-sheet
+      (is (= :signed-out (:auth-status s-loading-blocked)))
+      (is (true? (:auth-popup-blocked? s-loading-blocked)))
+      ;; Manual re-sign-in passes email hint and prompt "" (skips account chooser)
+      (is (= [[:effect/google-sign-in {:client-id "cid-1" :prompt "" :hint "user@example.com"}]]
+             eff-reauth))
+      ;; Proactive refresh passes email hint
+      (is (= [[:effect/google-silent-refresh {:client-id "cid-1" :hint "user@example.com"}]]
+             eff-refresh))
+      ;; Token received clears expired + popup-blocked state and with :skip-reload? true does NOT overwrite dirty edits
+      (is (false? (:token-expired? s-skip)))
+      (is (false? (:auth-popup-blocked? s-skip)))
+      (is (some #(= :effect/schedule-token-refresh (first %)) eff-skip))
+      (is (not (some #(= :effect/load-or-create-sheet (first %)) eff-skip))))))
+
+(deftest aspirational-ideas-actions-and-cross-list-moves-test
+  (testing "creating, sizing, manually reordering, and moving items between Stream and Aspirational"
+    (let [s0 (base-state)
+          {s1 :state} (actions/plan-action s0 [:idea/open-composer])
+          {s2 :state} (actions/plan-action s1 [:idea/composer-update :text "Write a sci-fi novella"])
+          {s3 :state} (actions/plan-action s2 [:idea/composer-update :size :xl])
+          {s4 :state eff4 :effects} (actions/plan-action s3 [:idea/composer-submit])
+          idea1 (first (:ideas s4))
+          ;; Move main stream entry tk1 -> Aspirational list
+          {s5 :state eff5 :effects} (actions/plan-action s4 [:entry/move-to-ideas "tk1"])
+          ;; Reorder second idea above first
+          idea2-id (:id (second (:ideas s5)))
+          {s6 :state eff6 :effects} (actions/plan-action s5 [:idea/move-direction idea2-id :up])
+          ;; Move idea1 back to Stream on 2026-12-05
+          {s7 :state eff7 :effects} (actions/plan-action s6 [:idea/move-to-stream (:id idea1) "2026-12-05"])
+          ;; Undo move back to Stream
+          {s8 :state} (actions/plan-action s7 [:ui/undo-move-to-stream])
+          ;; Mobile swipe pane switching
+          {s9 :state} (actions/plan-action s8 [:ui/set-mobile-pane :ideas])]
+      (is (= 1 (count (:ideas s4))))
+      (is (= :xl (:size idea1)))
+      (is (= "Write a sci-fi novella" (:text idea1)))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff4))
+      ;; tk1 removed from entries and added to ideas
+      (is (nil? (model/find-entry (:entries s5) "tk1")))
+      (is (= 2 (count (:ideas s5))))
+      (is (some #(= [:effect/sync-entries {:immediate? true}] %) eff5))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff5))
+      ;; Manual reorder swapped order
+      (is (= [idea2-id (:id idea1)] (mapv :id (:ideas s6))))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff6))
+      ;; Moving idea1 to Stream removed from ideas and created scheduled task
+      (is (= 1 (count (:ideas s7))))
+      (is (some #(and (= "Write a sci-fi novella" (:text %))
+                      (= "2026-12-05" (:date %))
+                      (= :task (:type %)))
+                (:entries s7)))
+      (is (some #(= [:effect/sync-entries {:immediate? true}] %) eff7))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff7))
+      ;; Undo restored idea1
+      (is (= 2 (count (:ideas s8))))
+      (is (= :ideas (:active-mobile-pane s9))))))
+
+(deftest read-only-when-disconnected-from-google-sheet-test
+  (testing "editing and mutations are blocked when disconnected in Google Sheet mode"
+    (let [connected (assoc (actions/initial-state {:today "2026-12-14" :client-id "cid-1"})
+                           :storage-mode :google
+                           :auth-status :ready
+                           :access-token "tok"
+                           :spreadsheet-id "sheet-1"
+                           :sync-status :synced
+                           :entries [(model/make-entry {:id "t1" :type :task :date "2026-12-14" :text "Ship"})])
+          expired (assoc connected :token-expired? true)
+          offline (assoc connected :offline? true)
+          sync-err (assoc connected :sync-status :error)
+          no-sheet (assoc connected :spreadsheet-id nil)]
+      (is (false? (model/read-only? connected)))
+      (is (true? (model/read-only? expired)))
+      (is (true? (model/read-only? offline)))
+      (is (true? (model/read-only? sync-err)))
+      (is (true? (model/read-only? no-sheet)))
+      ;; Mutating actions are blocked when disconnected
+      (is (= expired (:state (actions/plan-action expired [:entry/toggle-task "t1" "2026-12-14"]))))
+      (is (= expired (:state (actions/plan-action expired [:entry/update-field "t1" :text "Changed"]))))
+      (is (= expired (:state (actions/plan-action expired [:composer/open-top :task]))))
+      (is (= expired (:state (actions/plan-action expired [:idea/open-composer]))))
+      (is (= expired (:state (actions/plan-action expired [:entry/hover-enter "t1" "t1"]))))
+      ;; Re-sign in and sign out remain allowed
+      (is (seq (:effects (actions/plan-action expired [:auth/reauthorize-google]))))
+      ;; Going offline closes any open editor/composer
+      (let [{s-off :state} (actions/plan-action (assoc connected :editing-id "t1") [:system/set-online false])]
+        (is (true? (:offline? s-off)))
+        (is (nil? (:editing-id s-off)))))))
+
+(deftest complete-and-end-recurring-task-series-test
+  (testing "completing and stopping a recurring task keeps past data and removes future occurrences"
+    (let [rec-task (model/make-entry {:id "rec-1"
+                                      :type :task
+                                      :date "2026-12-01"
+                                      :recurrence "daily"
+                                      :completed-dates #{"2026-12-01" "2026-12-02"}
+                                      :text "Take antibiotics"})
+          s0 (assoc (base-state) :today "2026-12-03" :entries [rec-task])
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:entry/complete-and-end-series "rec-1" "2026-12-03"])
+          ended (model/find-entry (:entries s1) "rec-1")
+          days (model/build-feed-days (:entries s1) {:today "2026-12-03"
+                                                     :window-before 2
+                                                     :window-after 2
+                                                     :hide-completed? false})
+          by-date (into {} (map (juxt :date #(count (:tasks %))) days))
+          {s2 :state} (actions/plan-action s1 [:ui/undo-end-series])]
+      (is (= "daily|until:2026-12-03" (:recurrence ended)))
+      (is (= #{"2026-12-01" "2026-12-02" "2026-12-03"} (:completed-dates ended)))
+      ;; Past and today kept; future (Dec 4 & Dec 5) removed
+      (is (= 1 (get by-date "2026-12-01")))
+      (is (= 1 (get by-date "2026-12-02")))
+      (is (= 1 (get by-date "2026-12-03")))
+      (is (= 0 (get by-date "2026-12-04")))
+      (is (= 0 (get by-date "2026-12-05")))
+      (is (some #(= [:effect/sync-entries {:immediate? true}] %) eff1))
+      ;; Undo restores original ongoing recurrence
+      (is (= "daily" (:recurrence (model/find-entry (:entries s2) "rec-1"))))
+      (is (= #{"2026-12-01" "2026-12-02"} (:completed-dates (model/find-entry (:entries s2) "rec-1")))))))
+
+(deftest background-refresh-and-silent-merge-test
+  (testing "silent sheet load merges remote updates instead of clobbering unsynced local task toggles"
+    (let [t1 (model/make-entry {:id "t1" :type :task :date "2026-12-15" :text "Desktop task" :completed false :updated-at "2026-12-15T08:00:00Z"})
+          t2 (model/make-entry {:id "t2" :type :task :date "2026-12-15" :text "Local task" :completed false :updated-at "2026-12-15T08:00:00Z"})
+          s0 (assoc (actions/initial-state {:today "2026-12-15" :client-id "cid-1"})
+                    :storage-mode :google
+                    :auth-status :ready
+                    :access-token "tok"
+                    :spreadsheet-id "sheet-1"
+                    :sync-status :synced
+                    :entries [t1 t2]
+                    :synced-entries [t1 t2])
+          ;; Clean state allows background refresh
+          {eff-bg :effects} (actions/plan-action s0 [:sheet/background-refresh])
+          ;; Local user checks off t2 (immediate mutation, doesn't set :dirty? explicitly)
+          {s1 :state} (actions/plan-action s0 [:entry/toggle-task "t2" "2026-12-15"])
+          ;; Background refresh should NOT fire while local entries diverge from :synced-entries
+          {eff-bg-blocked :effects} (actions/plan-action s1 [:sheet/background-refresh])
+          ;; If a silent :sheet/loaded arrives with t1 completed remotely, both t1 and t2 stay completed
+          remote-entries [(assoc t1 :completed true :updated-at "2026-12-15T09:00:00Z") t2]
+          {s2 :state} (actions/plan-action s1 [:sheet/loaded {:spreadsheet-id "sheet-1"
+                                                              :sheet-title "Entries"
+                                                              :entries remote-entries
+                                                              :row-count 3
+                                                              :silent? true}])]
+      (is (= :effect/load-or-create-sheet (ffirst eff-bg)))
+      (is (empty? eff-bg-blocked))
+      (is (true? (:completed (model/find-entry (:entries s2) "t1"))))
+      (is (true? (:completed (model/find-entry (:entries s2) "t2"))))
+      (is (true? (:dirty? s2))))))

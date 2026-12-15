@@ -20,10 +20,77 @@ data class RescheduleOption(
     val targetDate: LocalDate
 )
 
+data class ActiveTaskNotification(
+    val notificationId: Int,
+    val entryId: String?,
+    val occurrenceDate: String?
+)
+
 /**
  * Pure notification planning logic (JVM unit-testable without Android framework mocks).
  */
 object NotificationPlanner {
+
+    private const val TASK_NOTIFICATION_ID_BASE = 600_000
+    private const val TASK_NOTIFICATION_ID_MASK = 0x7FFF
+
+    fun taskNotificationId(entryId: String): Int =
+        TASK_NOTIFICATION_ID_BASE + (entryId.hashCode() and TASK_NOTIFICATION_ID_MASK)
+
+    fun isTaskNotificationId(notificationId: Int): Boolean =
+        notificationId in TASK_NOTIFICATION_ID_BASE..(TASK_NOTIFICATION_ID_BASE + TASK_NOTIFICATION_ID_MASK)
+
+    /**
+     * Returns the set of active task notification IDs that should be purged because their
+     * corresponding task was completed (for its occurrence date if recurring) or deleted.
+     */
+    fun taskNotificationIdsToPurge(
+        entries: List<Entry>,
+        activeNotifications: List<ActiveTaskNotification>,
+        today: LocalDate
+    ): Set<Int> {
+        if (activeNotifications.isEmpty()) return emptySet()
+        val todayIso = today.toString()
+        val byId = entries.associateBy { it.id }
+        val tasksByNotifId = entries
+            .filter { it.type == EntryType.TASK }
+            .groupBy { taskNotificationId(it.id) }
+
+        val toPurge = mutableSetOf<Int>()
+        for (active in activeNotifications) {
+            if (!isTaskNotificationId(active.notificationId)) continue
+            val entryId = active.entryId
+            if (!entryId.isNullOrBlank()) {
+                val entry = byId[entryId]
+                val shouldPurge = when {
+                    entry == null || entry.type != EntryType.TASK -> true
+                    entry.isRecurringTask() -> {
+                        val occDate = Entry.normalizeDate(active.occurrenceDate) ?: todayIso
+                        entry.isCompletedOnDate(occDate)
+                    }
+                    else -> entry.completed
+                }
+                if (shouldPurge) {
+                    toPurge.add(active.notificationId)
+                }
+            } else {
+                // Fallback for notifications posted before entryId extras were attached
+                val candidates = tasksByNotifId[active.notificationId].orEmpty()
+                val shouldPurge = candidates.isEmpty() || candidates.all { entry ->
+                    if (entry.isRecurringTask()) {
+                        val occDate = Entry.normalizeDate(active.occurrenceDate) ?: todayIso
+                        entry.isCompletedOnDate(occDate)
+                    } else {
+                        entry.completed
+                    }
+                }
+                if (shouldPurge) {
+                    toPurge.add(active.notificationId)
+                }
+            }
+        }
+        return toPurge
+    }
 
     fun upcomingEventAlerts(
         entries: List<Entry>,

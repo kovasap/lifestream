@@ -56,6 +56,33 @@
 (defn save-entries! [entries]
   (call-native! "saveEntries" (entries->json entries)))
 
+(defn ideas->json [ideas]
+  (.stringify
+   js/JSON
+   (clj->js
+    (mapv (fn [idea]
+            {"id" (:id idea)
+             "text" (or (:text idea) "")
+             "size" (get model/idea-size-wire (model/normalize-idea-size (:size idea)) "medium")
+             "tags" (vec (or (:tags idea) []))
+             "order" (or (:order idea) 0.0)
+             "createdAt" (or (:created-at idea) "")
+             "updatedAt" (or (:updated-at idea) "")})
+          ideas))))
+
+(defn save-ideas! [ideas]
+  (call-native! "saveIdeas" (ideas->json ideas)))
+
+(defn- json-idea->idea [m]
+  (model/make-idea
+   {:id (get m "id")
+    :text (get m "text")
+    :size (get m "size")
+    :tags (get m "tags")
+    :order (get m "order")
+    :created-at (get m "createdAt")
+    :updated-at (get m "updatedAt")}))
+
 (defn- json-entry->entry [m]
   (model/make-entry
    {:id (get m "id")
@@ -85,6 +112,8 @@
                   (let [raw (js->clj (.parse js/JSON json-str))
                         entries (when-let [es (get raw "entries")]
                                   (mapv json-entry->entry es))
+                        ideas (when-let [is (get raw "ideas")]
+                                (mapv json-idea->idea is))
                         payload (cond-> {}
                                   (contains? raw "storageMode")
                                   (assoc :storage-mode (parse-kw (get raw "storageMode")))
@@ -92,10 +121,14 @@
                                   (assoc :auth-status (parse-kw (get raw "authStatus")))
                                   (some? entries)
                                   (assoc :entries entries)
+                                  (some? ideas)
+                                  (assoc :ideas ideas)
                                   (contains? raw "spreadsheetId")
                                   (assoc :spreadsheet-id (get raw "spreadsheetId"))
                                   (contains? raw "sheetTitle")
                                   (assoc :sheet-title (get raw "sheetTitle"))
+                                  (contains? raw "ideasSheetTitle")
+                                  (assoc :ideas-sheet-title (get raw "ideasSheetTitle"))
                                   (contains? raw "syncStatus")
                                   (assoc :sync-status (parse-kw (get raw "syncStatus")))
                                   (contains? raw "syncError")
@@ -117,6 +150,17 @@
               (fn [entry-id]
                 (when (and (string? entry-id) (not (str/blank? entry-id)))
                   (dispatch! [[:entry/select entry-id]]))))
+    (gobj/set receiver "openIdeas"
+              (fn []
+                (dispatch! [[:ui/set-mobile-pane :ideas]])))
+    (gobj/set receiver "openIdeaComposer"
+              (fn []
+                (dispatch! [[:idea/open-composer]])))
+    (gobj/set receiver "selectIdea"
+              (fn [idea-id]
+                (if (and (string? idea-id) (not (str/blank? idea-id)))
+                  (dispatch! [[:idea/select idea-id]])
+                  (dispatch! [[:ui/set-mobile-pane :ideas]]))))
     (gobj/set receiver "receiveTaskLists"
               (fn [json-str]
                 (try

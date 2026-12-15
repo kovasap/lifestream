@@ -3,7 +3,6 @@ package com.lifestream.app.notifications
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import androidx.core.app.NotificationManagerCompat
 import com.lifestream.app.data.LifestreamRepository
 
 /**
@@ -23,7 +22,7 @@ class CompleteTaskReceiver : BroadcastReceiver() {
         repo.toggleTaskCompleted(entryId, forceCompleted = true, occurrenceDate = occurrenceDate)
 
         if (notifId != -1) {
-            NotificationManagerCompat.from(context).cancel(notifId)
+            NotificationReceiver.cancelTaskNotification(context, notifId)
         }
     }
 

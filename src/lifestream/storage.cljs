@@ -7,6 +7,7 @@
 (def ^:private client-id-key "lifestream.googleClientId")
 (def ^:private prefs-key "lifestream.prefs")
 (def ^:private demo-entries-key "lifestream.demoEntries")
+(def ^:private demo-ideas-key "lifestream.demoIdeas")
 (def ^:private session-key "lifestream.session")
 (def ^:private tag-mru-key "lifestream.tagMru")
 (def ^:private tag-colors-key "lifestream.tagColors")
@@ -91,10 +92,19 @@
                                   (number? exp)
                                   (> (- exp now) 60000))
                 entries (when (sequential? (:cached-entries parsed))
-                          (mapv model/make-entry (:cached-entries parsed)))]
+                          (mapv model/make-entry (:cached-entries parsed)))
+                synced-entries (when (sequential? (:synced-entries parsed))
+                                 (mapv model/make-entry (:synced-entries parsed)))
+                ideas (when (sequential? (:cached-ideas parsed))
+                        (mapv model/make-idea (:cached-ideas parsed)))
+                synced-ideas (when (sequential? (:synced-ideas parsed))
+                               (mapv model/make-idea (:synced-ideas parsed)))]
             (assoc parsed
                    :token-valid? token-valid?
-                   :cached-entries entries))))
+                   :cached-entries entries
+                   :synced-entries (or synced-entries entries)
+                   :cached-ideas ideas
+                   :synced-ideas (or synced-ideas ideas)))))
       (catch :default _ nil))))
 
 (defn save-session! [session-update]
@@ -120,3 +130,19 @@
 
 (defn save-demo-entries! [entries]
   (ls-set! demo-entries-key (pr-str (vec entries))))
+
+(defn load-demo-ideas []
+  (if-let [raw (ls-get demo-ideas-key)]
+    (try
+      (let [parsed (edn/read-string raw)]
+        (if (sequential? parsed)
+          (mapv model/make-idea parsed)
+          (model/sample-demo-ideas)))
+      (catch :default _
+        (model/sample-demo-ideas)))
+    (let [samples (model/sample-demo-ideas)]
+      (ls-set! demo-ideas-key (pr-str samples))
+      samples)))
+
+(defn save-demo-ideas! [ideas]
+  (ls-set! demo-ideas-key (pr-str (vec ideas))))

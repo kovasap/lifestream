@@ -1,12 +1,14 @@
 package com.lifestream.app.notifications
 
 import android.Manifest
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -67,6 +69,7 @@ class NotificationReceiver : BroadcastReceiver() {
         const val ACTION_EVENT_ALERT = "com.lifestream.app.ACTION_EVENT_ALERT"
         const val ACTION_DAILY_TASKS = "com.lifestream.app.ACTION_DAILY_TASKS"
         const val EXTRA_ENTRY_ID = "entry_id"
+        const val EXTRA_OCCURRENCE_DATE = "occurrence_date"
         const val EXTRA_TITLE = "title"
         const val EXTRA_TIME_LABEL = "time_label"
         const val EXTRA_LEAD_MINUTES = "lead_minutes"
@@ -132,12 +135,13 @@ class NotificationReceiver : BroadcastReceiver() {
 
         fun postSingleTaskNotification(context: Context, task: Entry) {
             if (!hasNotificationPermission(context)) return
-            val notifId = 600_000 + (task.id.hashCode() and 0x7FFF)
+            val notifId = NotificationPlanner.taskNotificationId(task.id)
+            val occDate = LocalDate.now().toString()
 
             val completeIntent = Intent(context, CompleteTaskReceiver::class.java).apply {
                 action = CompleteTaskReceiver.ACTION_MARK_COMPLETE
                 putExtra(CompleteTaskReceiver.EXTRA_ENTRY_ID, task.id)
-                putExtra(CompleteTaskReceiver.EXTRA_OCCURRENCE_DATE, LocalDate.now().toString())
+                putExtra(CompleteTaskReceiver.EXTRA_OCCURRENCE_DATE, occDate)
                 putExtra(CompleteTaskReceiver.EXTRA_NOTIFICATION_ID, notifId)
             }
             val completePendingIntent = PendingIntent.getBroadcast(
@@ -160,6 +164,11 @@ class NotificationReceiver : BroadcastReceiver() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
+            val metaExtras = Bundle().apply {
+                putString(EXTRA_ENTRY_ID, task.id)
+                putString(EXTRA_OCCURRENCE_DATE, occDate)
+            }
+
             val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_TASKS)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(task.text.ifBlank { "Task due today" })
@@ -168,6 +177,7 @@ class NotificationReceiver : BroadcastReceiver() {
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setGroup(GROUP_KEY_TASKS)
                 .setAutoCancel(true)
+                .addExtras(metaExtras)
                 .setContentIntent(openEntryPendingIntent(context, task.id, notifId + 100_000))
                 .addAction(
                     R.drawable.ic_check_box_checked,
@@ -189,17 +199,121 @@ class NotificationReceiver : BroadcastReceiver() {
             tasks.forEach { postSingleTaskNotification(context, it) }
 
             if (tasks.size > 1) {
-                val summary = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_TASKS)
-                    .setSmallIcon(R.drawable.ic_notification)
-                    .setContentTitle("${tasks.size} tasks for today")
-                    .setContentText(tasks.joinToString(" · ") { it.text })
-                    .setGroup(GROUP_KEY_TASKS)
-                    .setGroupSummary(true)
-                    .setAutoCancel(true)
-                    .setContentIntent(openEntryPendingIntent(context, "", SUMMARY_ID_TASKS))
-                    .build()
-                NotificationManagerCompat.from(context).notify(SUMMARY_ID_TASKS, summary)
+                postTaskSummaryNotification(context, tasks.map { it.text.ifBlank { "Task" } }, silent = false)
             }
+        }
+
+        private fun postTaskSummaryNotification(
+            context: Context,
+            taskTitles: List<String>,
+            silent: Boolean
+        ) {
+            if (taskTitles.size <= 1 || !hasNotificationPermission(context)) return
+            val builder = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_TASKS)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("${taskTitles.size} tasks for today")
+                .setContentText(taskTitles.joinToString(" · "))
+                .setGroup(GROUP_KEY_TASKS)
+                .setGroupSummary(true)
+                .setAutoCancel(true)
+                .setContentIntent(openEntryPendingIntent(context, "", SUMMARY_ID_TASKS))
+            if (silent) {
+                builder.setSilent(true)
+            }
+            NotificationManagerCompat.from(context).notify(SUMMARY_ID_TASKS, builder.build())
+        }
+
+        /**
+         * Purges any active task notifications whose tasks have been completed (or deleted),
+         * and updates or dismisses the task group summary notification accordingly.
+         */
+        fun purgeCompletedTaskNotifications(context: Context, entries: List<Entry>) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            val activeSbns = try {
+                nm.activeNotifications.orEmpty()
+            } catch (_: Exception) {
+                return
+            }
+
+            val activeTaskSbns = activeSbns.filter { NotificationPlanner.isTaskNotificationId(it.id) }
+            val hasSummary = activeSbns.any { it.id == SUMMARY_ID_TASKS }
+            if (activeTaskSbns.isEmpty()) {
+                if (hasSummary) nm.cancel(SUMMARY_ID_TASKS)
+                return
+            }
+
+            val activeModels = activeTaskSbns.map { sbn ->
+                val extras = sbn.notification?.extras
+                ActiveTaskNotification(
+                    notificationId = sbn.id,
+                    entryId = extras?.getString(EXTRA_ENTRY_ID),
+                    occurrenceDate = extras?.getString(EXTRA_OCCURRENCE_DATE)
+                )
+            }
+
+            val toPurge = NotificationPlanner.taskNotificationIdsToPurge(
+                entries = entries,
+                activeNotifications = activeModels,
+                today = LocalDate.now()
+            )
+            if (toPurge.isEmpty()) return
+
+            for (id in toPurge) {
+                nm.cancel(id)
+            }
+
+            if (hasSummary) {
+                val remaining = activeTaskSbns.filterNot { it.id in toPurge }
+                if (remaining.size <= 1) {
+                    nm.cancel(SUMMARY_ID_TASKS)
+                } else {
+                    val remainingTitles = remaining.mapNotNull { sbn ->
+                        sbn.notification?.extras?.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString()
+                            ?.takeIf { it.isNotBlank() }
+                    }
+                    if (remainingTitles.size > 1) {
+                        postTaskSummaryNotification(context, remainingTitles, silent = true)
+                    }
+                }
+            }
+        }
+
+        /**
+         * Cancels a specific task notification and cleans up the group summary if <= 1 remains.
+         */
+        fun cancelTaskNotification(context: Context, notificationId: Int) {
+            if (notificationId == -1) return
+            val nm = context.getSystemService(NotificationManager::class.java)
+            if (nm == null) {
+                NotificationManagerCompat.from(context).cancel(notificationId)
+                return
+            }
+            nm.cancel(notificationId)
+            val activeSbns = try {
+                nm.activeNotifications.orEmpty()
+            } catch (_: Exception) {
+                return
+            }
+            val hasSummary = activeSbns.any { it.id == SUMMARY_ID_TASKS }
+            if (!hasSummary) return
+            val remaining = activeSbns.filter {
+                NotificationPlanner.isTaskNotificationId(it.id) && it.id != notificationId
+            }
+            if (remaining.size <= 1) {
+                nm.cancel(SUMMARY_ID_TASKS)
+            } else {
+                val remainingTitles = remaining.mapNotNull { sbn ->
+                    sbn.notification?.extras?.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString()
+                        ?.takeIf { it.isNotBlank() }
+                }
+                if (remainingTitles.size > 1) {
+                    postTaskSummaryNotification(context, remainingTitles, silent = true)
+                }
+            }
+        }
+
+        fun cancelAllActiveNotifications(context: Context) {
+            NotificationManagerCompat.from(context).cancelAll()
         }
 
         /**

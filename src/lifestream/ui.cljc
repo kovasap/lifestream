@@ -86,6 +86,33 @@
    [:circle {:cx "8" :cy "8" :r "1.35"}]
    [:circle {:cx "12.5" :cy "8" :r "1.35"}]])
 
+(defn- icon-sparkle []
+  [:svg.icon {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M8 1.75l1.45 4.05L13.5 7.25l-4.05 1.45L8 12.75 6.55 8.7 2.5 7.25l4.05-1.45L8 1.75z"
+           :stroke "currentColor" :stroke-width "1.35" :stroke-linejoin "round"}]])
+
+(defn- icon-arrow-right []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M3.5 8h9M9 4.5L12.5 8 9 11.5"
+           :stroke "currentColor" :stroke-width "1.5" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
+(defn- icon-arrow-left []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M12.5 8h-9M7 4.5L3.5 8 7 11.5"
+           :stroke "currentColor" :stroke-width "1.5" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
+(defn- icon-check-stop []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M2.75 8.5l2.75 2.75L11 5.75M13.25 4v8"
+           :stroke "currentColor" :stroke-width "1.5" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
+(defn- icon-lock []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:rect {:x "3.25" :y "7.25" :width "9.5" :height "6.5" :rx "1.5"
+           :stroke "currentColor" :stroke-width "1.4"}]
+   [:path {:d "M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2"
+           :stroke "currentColor" :stroke-width "1.4" :stroke-linecap "round"}]])
+
 ;; --- Auth / Onboarding Screen ---
 
 (defn auth-view [state]
@@ -164,16 +191,22 @@
 ;; --- Top Header Toolbar & Tag Filter ---
 
 (defn- sync-status-pill [state]
-  (let [{:keys [storage-mode sync-status sync-error token-expired?]} state]
+  (let [{:keys [storage-mode sync-status sync-error token-expired? offline?]} state]
     (if (= storage-mode :demo)
       [:span.sync-pill.is-demo "Local Demo"]
-      (case sync-status
-        :saving
+      (cond
+        offline?
+        [:span.sync-pill.is-error
+         {:title "Offline — editing disabled until reconnected to Google Sheets"}
+         [:span.status-dot]
+         "Offline"]
+
+        (= sync-status :saving)
         [:span.sync-pill.is-saving [:span.status-dot] "Saving…"]
 
-        :error
+        (or (= sync-status :error) token-expired?)
         [:span.sync-pill.is-error
-         {:title (or sync-error "Sync failed")}
+         {:title (or sync-error "Not connected to Google Sheets")}
          [:span.status-dot]
          (if token-expired? "Session expired" "Sync error")
          [:button.inline-link-btn
@@ -184,9 +217,47 @@
                           [:sheet/refresh])]}}
           (if token-expired? "Re-sign in" "Retry")]]
 
+        (model/read-only? state)
+        [:span.sync-pill.is-error
+         {:title "Not connected to Google Sheet"}
+         [:span.status-dot]
+         "Disconnected"]
+
+        :else
         [:span.sync-pill.is-synced [:span.status-dot] "Synced"]))))
 
-(defn- header-more-menu [state]
+(defn- read-only-banner [state]
+  (when (model/read-only? state)
+    (let [{:keys [token-expired? auth-popup-blocked? offline? sync-error access-token android-mode?]} state
+          needs-auth? (or token-expired?
+                          (and (not android-mode?) (str/blank? (or access-token ""))))
+          popup-blocked? (and (not offline?) (not android-mode?) (boolean auth-popup-blocked?))
+          reason (cond
+                   offline? "You appear to be offline."
+                   popup-blocked? "Session expired — click anywhere to reconnect automatically (allow popups for this site for hands-free background refresh)."
+                   needs-auth? "Your Google Sheets session has expired."
+                   (not (str/blank? sync-error)) sync-error
+                   :else "Not connected to your Lifestream Google Sheet.")]
+      [:div.read-only-banner
+       {:role "status"
+        :aria-live "polite"
+        :on {:click [[:event/stop-propagation]]}}
+       [:div.read-only-banner-text
+        (icon-lock)
+        [:span [:strong "Read-only: "] reason (when-not popup-blocked? " Editing is disabled until connected to Google Sheets.")]]
+       (when-not offline?
+         [:button.btn.btn-sm.read-only-action-btn
+          {:type "button"
+           :on {:click [[:event/stop-propagation]
+                        (if needs-auth?
+                          [:auth/reauthorize-google]
+                          [:sheet/refresh])]}}
+          (cond
+            popup-blocked? "Reconnect now"
+            needs-auth? "Re-sign in"
+            :else "Reconnect")])])))
+
+(defn- header-more-menu [state read-only?]
   (let [{:keys [storage-mode spreadsheet-id open-dropdown android-mode?]} state
         open? (= open-dropdown :header-more)]
     [:div.hover-dropdown.header-more-dropdown
@@ -214,6 +285,7 @@
             [:button.hover-menu-item
              {:type "button"
               :role "menuitem"
+              :disabled read-only?
               :aria-label "Import from Google Tasks"
               :on {:click [[:event/stop-propagation] [:ui/close-dropdown :header-more] [:gtasks/open]]}}
              (icon-import)
@@ -221,6 +293,7 @@
             [:button.hover-menu-item
              {:type "button"
               :role "menuitem"
+              :disabled read-only?
               :aria-label "Import from Google Calendar"
               :on {:click [[:event/stop-propagation] [:ui/close-dropdown :header-more] [:gcal/open]]}}
              (icon-calendar)
@@ -311,7 +384,7 @@
                                 (when (= curr-color c) "is-current")]
                         :on {:click [[:event/stop-propagation] [:tag/set-color tag c]]}}])])]))])]])]))
 
-(defn header-bar [state mru-tags]
+(defn header-bar [state mru-tags read-only?]
   (let [hide-completed? (:hide-completed? state)
         done-count (model/completed-task-count (:entries state))
         active-tags (:active-tags state)
@@ -347,6 +420,8 @@
 
        [:button.btn.btn-primary.header-new-btn
         {:type "button"
+         :disabled read-only?
+         :title (when read-only? "Connect to Google Sheets to add entries")
          :on {:click [[:event/stop-propagation] [:composer/open-top :observation]]}}
         (icon-plus)
         [:span "New"]]
@@ -359,7 +434,7 @@
            :on {:click [[:event/stop-propagation] [:android/open-settings]]}}
           (icon-settings)])
 
-       (header-more-menu state)]]
+       (header-more-menu state read-only?)]]
 
      (when (seq active-tags)
        [:div.active-filter-bar
@@ -653,7 +728,15 @@
           {:recurrence recurrence
            :anchor-date (or display-date date)
            :pin-on-focus? true
-           :on-update (fn [field val] [:entry/update-custom-recurrence id field val (or display-date date)])})])
+           :on-update (fn [field val] [:entry/update-custom-recurrence id field val (or display-date date)])})
+         (when (model/recurring-task? entry)
+           [:button.btn.btn-secondary.btn-sm.btn-end-series
+            {:type "button"
+             :title "Check off this occurrence and remove all future occurrences while keeping past history"
+             :on {:click [[:event/stop-propagation]
+                          [:entry/complete-and-end-series id (or display-date date)]]}}
+            (icon-check-stop)
+            [:span "Complete & stop future"]])])
 
       [:div.side-panel-section
        (tags-editor
@@ -677,6 +760,12 @@
           :on {:click [[:event/stop-propagation] [:entry/delete id]]}}
          (icon-trash)
          [:span "Delete"]]
+        [:button.btn.btn-ghost.btn-sm.btn-move-to-ideas
+         {:type "button"
+          :title "Move to Aspirational list (removes date/time)"
+          :on {:click [[:event/stop-propagation] [:entry/move-to-ideas id]]}}
+         [:span "Ideas"]
+         (icon-arrow-right)]
         (when (and (= type :observation) (> (or obs-count 0) 1))
           [:div.reorder-group
            [:button.icon-btn.btn-xs
@@ -699,7 +788,7 @@
 ;; --- Unified Entry Card (Fixed Normal Size; In-Place Cursor on Hover + Floating Right Panel) ---
 
 (defn- entry-row-card
-  [entry {:keys [is-editing? obs-index obs-count dragging-id drag-over-id
+  [entry {:keys [is-editing? read-only? obs-index obs-count dragging-id drag-over-id
                  animating-completed animating-moved active-tags tag-colors
                  mru-tags entry-tag-input open-dropdown]}]
   (let [{:keys [id type time text tags recurrence display-date display-completed?
@@ -717,31 +806,38 @@
         multi-obs? (and is-obs? (> (or obs-count 0) 1))
         can-up? (and multi-obs? (> obs-index 0))
         can-down? (and multi-obs? (< obs-index (dec obs-count)))
-        formatted-time (when is-event? (dates/format-time-12h time))]
+        formatted-time (when is-event? (dates/format-time-12h time))
+        editing-active? (and is-editing? (not read-only?))]
     [:div.entry-row-wrap
-     {:replicant/key occ-key
-      :class (when is-editing? "is-active-row")
-      :on {:mouseenter [[:entry/hover-enter id occ-key]]}}
+     (cond-> {:replicant/key occ-key
+              :class (when editing-active? "is-active-row")}
+       (not read-only?) (assoc :on {:mouseenter [[:entry/hover-enter id occ-key]]}))
 
      [:div.entry-card.is-compact
       {:class [(str "entry-" (name type))
                (when is-overdue? "is-overdue")
-               (when is-editing? "is-editing")
+               (when editing-active? "is-editing")
+               (when read-only? "is-read-only")
                (when (and is-task? completed?) "is-completed")
                (when (= dragging-id id) "is-dragging")
                (when (= drag-over-id id) "is-drag-over")
                (when just-completed? "is-just-completed")
                (when just-moved? "is-just-moved")]
-       :draggable "true"
-       :title "Hover to type · Drag grip to reorder or move to another date"
-       :on {:click [[:event/stop-propagation] [:entry/select id occ-key]]
-            :dragstart [[:event/set-drag-data id] [:entry/drag-start id]]
-            :dragover [[:event/prevent-default] [:event/stop-propagation] [:entry/drag-over id]]
-            :drop [[:event/prevent-default] [:event/stop-propagation] [:entry/drop id]]
-            :dragend [[:entry/drag-end]]}}
+       :draggable (if read-only? "false" "true")
+       :title (if read-only?
+                "Read-only — connect to Google Sheets to edit"
+                "Hover to type · Drag grip to reorder or move to another date")
+       :on (if read-only?
+             {:click [[:event/stop-propagation]]}
+             {:click [[:event/stop-propagation] [:entry/select id occ-key]]
+              :dragstart [[:event/set-drag-data id] [:entry/drag-start id]]
+              :dragover [[:event/prevent-default] [:event/stop-propagation] [:entry/drag-over id]]
+              :drop [[:event/prevent-default] [:event/stop-propagation] [:entry/drop id]]
+              :dragend [[:entry/drag-end]]})}
 
-      ;; Drag handle grip (always available, even while editing)
-      [:span.drag-grip {:aria-hidden "true"} (icon-grip)]
+      ;; Drag handle grip (always available when editable)
+      (when-not read-only?
+        [:span.drag-grip {:aria-hidden "true"} (icon-grip)])
 
       ;; Category-specific leading marker
       (cond
@@ -756,6 +852,7 @@
          [:input.task-checkbox
           {:type "checkbox"
            :checked completed?
+           :disabled read-only?
            :aria-label (str "Mark \"" text "\" as " (if completed? "incomplete" "completed"))
            :on {:click [[:event/stop-propagation]]
                 :change [[:event/stop-propagation] [:entry/toggle-task id (or display-date (:date entry))]]}}]
@@ -767,7 +864,7 @@
 
       ;; Entry text — switches cleanly to same-size auto-growing inline textarea on hover!
       [:div.entry-content
-       (if is-editing?
+       (if editing-active?
          [:textarea.inline-entry-textarea
           {:replicant/key (str "inline-ta-" occ-key)
            :rows 1
@@ -783,7 +880,7 @@
                 :keydown [[:entry/editor-keydown :event/key :event/meta-or-ctrl?]]}}]
          [:div.entry-text
           (if (str/blank? text)
-            [:span.entry-placeholder "(Empty entry — hover to type)"]
+            [:span.entry-placeholder (if read-only? "(Empty entry)" "(Empty entry — hover to type)")]
             text)])
        (when (or is-overdue? rec? (seq tags))
          [:div.entry-meta-badges
@@ -806,7 +903,7 @@
              tag])])]
 
       ;; Subtle trailing controls for observation ordering (when not hovered)
-      (when (and multi-obs? (not is-editing?))
+      (when (and multi-obs? (not editing-active?) (not read-only?))
         [:div.entry-actions
          {:on {:click [[:event/stop-propagation]]}}
          [:button.icon-btn.btn-xs
@@ -825,7 +922,7 @@
           (icon-arrow-down)]])]
 
      ;; Floating inspector panel positioned to the right of the hovered entry
-     (when (and is-editing? (nil? dragging-id))
+     (when (and editing-active? (nil? dragging-id))
        (entry-side-panel entry {:obs-index obs-index
                                 :obs-count obs-count
                                 :mru-tags mru-tags
@@ -1360,13 +1457,14 @@
 
 ;; --- Day Row in the Vertical Schedule Feed ---
 
-(defn- day-row [day state mru-tags]
+(defn- day-row [day state mru-tags read-only?]
   (let [{:keys [date entries observations today? past? month-header gap-days]} day
         {:keys [editing-id editing-occ-key open-dropdown entry-tag-input composer
                 dragging-id drag-over-id drag-over-date
                 animating-completed animating-moved active-tags tag-colors]} state
         has-entries? (boolean (seq entries))
-        inline-composer? (and composer
+        inline-composer? (and (not read-only?)
+                              composer
                               (= (:mode composer) :inline)
                               (= (:date composer) date))
         is-drop-target? (= drag-over-date date)
@@ -1391,8 +1489,10 @@
                        (when past? "is-past")
                        (when (and (not has-entries?) (not inline-composer?)) "is-empty")
                        (when is-drop-target? "is-drop-target")]
-               :on {:dragover [[:event/prevent-default] [:entry/drag-over-day date]]
-                    :drop [[:event/prevent-default] [:entry/drop-on-day date]]}}
+               :on (if read-only?
+                     {}
+                     {:dragover [[:event/prevent-default] [:entry/drag-over-day date]]
+                      :drop [[:event/prevent-default] [:entry/drop-on-day date]]})}
         today? (assoc :replicant/on-mount [[:dom/register-today-node :dom/node]]))
 
       [:div.day-gutter
@@ -1418,6 +1518,7 @@
                                        (= editing-occ-key occ-key)
                                        (and (= editing-occ-key (:id e)) (not (:virtual-occurrence? e)))))]
               (entry-row-card e {:is-editing? is-editing?
+                                 :read-only? read-only?
                                  :obs-index obs-idx
                                  :obs-count obs-count
                                  :mru-tags mru-tags
@@ -1433,7 +1534,7 @@
        (when inline-composer?
          (composer-card composer mru-tags tag-colors open-dropdown false))
 
-       (when-not inline-composer?
+       (when (and (not inline-composer?) (not read-only?))
          [:div.day-quick-add
           [:button.quick-add-btn.qa-event
            {:type "button"
@@ -1450,7 +1551,7 @@
 
 ;; --- Overdue Tasks Section (Right Before Today) ---
 
-(defn- overdue-section [overdue-tasks state mru-tags]
+(defn- overdue-section [overdue-tasks state mru-tags read-only?]
   (let [{:keys [editing-id editing-occ-key open-dropdown entry-tag-input
                 dragging-id drag-over-id animating-completed animating-moved
                 active-tags tag-colors]} state
@@ -1468,6 +1569,7 @@
                 is-editing? (and (= editing-id (:id t))
                                  (= editing-occ-key occ-key))]
             (entry-row-card t {:is-editing? is-editing?
+                               :read-only? read-only?
                                :obs-index nil
                                :obs-count 0
                                :mru-tags mru-tags
@@ -1480,6 +1582,257 @@
                                :animating-moved animating-moved
                                :active-tags active-tags})))]]]]))
 
+;; --- Aspirational Project Ideas Panel (Dateless, Sized, Manually Orderable) ---
+
+(defn- size-pills [current-size on-select-fn]
+  [:div.size-pills {:role "radiogroup" :aria-label "Project size"}
+   (for [sz model/idea-sizes]
+     (let [selected? (= current-size sz)]
+       [:button.size-pill
+        {:replicant/key sz
+         :type "button"
+         :role "radio"
+         :title (get model/idea-size-labels sz)
+         :aria-label (str "Size " (get model/idea-size-labels sz))
+         :aria-checked (if selected? "true" "false")
+         :class [(str "size-" (name sz))
+                 (when selected? "is-selected")]
+         :on {:click [[:event/stop-propagation] (on-select-fn sz)]}}
+        (get model/idea-size-short-labels sz)]))])
+
+(defn- idea-composer-card
+  [{:keys [text size tags tag-input]} mru-tags tag-colors open-dropdown]
+  (let [sz (model/normalize-idea-size size)]
+    [:div.idea-composer-card
+     {:class (str "size-" (name sz))
+      :on {:click [[:event/stop-propagation]]}}
+     [:div.idea-composer-top
+      [:span.idea-size-field-label "Size"]
+      (size-pills sz (fn [s] [:idea/composer-update :size s]))]
+     [:textarea.editor-textarea.idea-composer-textarea
+      {:replicant/key "idea-composer-ta"
+       :rows 2
+       :placeholder "Aspirational project idea…"
+       :value (or text "")
+       :replicant/on-mount [[:dom/focus-end :dom/node]]
+       :on {:input [[:idea/composer-update :text :event/target.value]
+                    [:dom/auto-resize :dom/node]]
+            :keydown [[:idea/composer-keydown :event/key :event/meta-or-ctrl? :event/shift?]]}}]
+     (tags-editor
+      {:current-tags tags
+       :all-mru-tags mru-tags
+       :tag-colors tag-colors
+       :input-val tag-input
+       :dropdown-id :idea-composer-tags
+       :open-dropdown open-dropdown
+       :on-add (fn [tag] [:idea/composer-add-tag tag])
+       :on-remove (fn [tag] [:idea/composer-remove-tag tag])
+       :on-input (fn [val] [:idea/composer-update :tag-input val])
+       :on-keydown (fn [k] [:idea/composer-tag-keydown k])})
+     [:div.editor-footer
+      [:span.editor-hint "Enter to save · Esc to cancel"]
+      [:div.editor-footer-right
+       [:button.btn.btn-ghost.btn-sm
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:idea/composer-cancel]]}}
+        "Cancel"]
+       [:button.btn.btn-primary.btn-sm
+        {:type "button"
+         :disabled (str/blank? text)
+         :on {:click [[:event/stop-propagation] [:idea/composer-submit]]}}
+        "Add"]]]]))
+
+(defn- idea-card
+  [idea {:keys [idx total-count is-editing? read-only? dragging-idea-id drag-over-idea-id
+                active-tags tag-colors mru-tags idea-tag-input open-dropdown today]}]
+  (let [{:keys [id text size tags]} idea
+        sz (model/normalize-idea-size size)
+        size-cls (str "size-" (name sz))
+        can-up? (> idx 0)
+        can-down? (< idx (dec total-count))
+        editing-active? (and is-editing? (not read-only?))]
+    [:div.idea-card
+     {:replicant/key id
+      :class [size-cls
+              (when editing-active? "is-editing")
+              (when read-only? "is-read-only")
+              (when (= dragging-idea-id id) "is-dragging")
+              (when (= drag-over-idea-id id) "is-drag-over")]
+      :draggable (if read-only? "false" "true")
+      :title (if read-only?
+               "Read-only — connect to Google Sheets to edit"
+               "Hover to edit · Drag to reorder or drop onto a day in the stream")
+      :on (if read-only?
+            {:click [[:event/stop-propagation]]}
+            {:mouseenter [[:idea/hover-enter id]]
+             :click [[:event/stop-propagation] [:idea/select id]]
+             :dragstart [[:event/set-drag-data id] [:idea/drag-start id]]
+             :dragover [[:event/prevent-default] [:event/stop-propagation] [:idea/drag-over id]]
+             :drop [[:event/prevent-default] [:event/stop-propagation] [:idea/drop id]]
+             :dragend [[:idea/drag-end]]})}
+     [:div.idea-card-main
+      (when-not read-only?
+        [:span.drag-grip {:aria-hidden "true"} (icon-grip)])
+      [:span.idea-size-badge
+       {:class size-cls
+        :title (str "Size: " (get model/idea-size-labels sz))}
+       (get model/idea-size-short-labels sz)]
+      [:div.idea-card-content
+       (if editing-active?
+         [:textarea.inline-entry-textarea.idea-inline-textarea
+          {:replicant/key (str "idea-ta-" id)
+           :class size-cls
+           :rows 1
+           :placeholder "Describe your project idea…"
+           :value (or text "")
+           :replicant/on-mount [[:dom/focus-end :dom/node]]
+           :on {:click [[:event/stop-propagation]]
+                :input [[:idea/update-field id :text :event/target.value]
+                        [:dom/auto-resize :dom/node]]
+                :keydown [[:idea/editor-keydown :event/key :event/meta-or-ctrl?]]}}]
+         [:div.idea-text
+          {:class size-cls}
+          (if (str/blank? text)
+            [:span.entry-placeholder (if read-only? "(Empty idea)" "(Empty idea — hover to type)")]
+            text)])
+       (when (seq tags)
+         [:div.entry-meta-badges
+          (for [tag tags]
+            [:button.tag-chip
+             {:replicant/key tag
+              :type "button"
+              :class [(tag-color-class tag tag-colors)
+                      (when (contains? active-tags tag) "is-active")]
+              :title (str "Filter by " tag)
+              :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter tag]]}}
+             tag])])]
+      (when (and (> total-count 1) (not editing-active?) (not read-only?))
+        [:div.entry-actions.idea-reorder-quick
+         {:on {:click [[:event/stop-propagation]]}}
+         [:button.icon-btn.btn-xs
+          {:type "button"
+           :disabled (not can-up?)
+           :title "Move up"
+           :aria-label "Move idea up"
+           :on {:click [[:event/stop-propagation] [:idea/move-direction id :up]]}}
+          (icon-arrow-up)]
+         [:button.icon-btn.btn-xs
+          {:type "button"
+           :disabled (not can-down?)
+           :title "Move down"
+           :aria-label "Move idea down"
+           :on {:click [[:event/stop-propagation] [:idea/move-direction id :down]]}}
+          (icon-arrow-down)]])]
+     (when (and editing-active? (nil? dragging-idea-id))
+       [:div.idea-editor-drawer
+        {:on {:click [[:event/stop-propagation]]}}
+        [:div.idea-editor-row
+         [:span.idea-size-field-label "Size"]
+         (size-pills sz (fn [s] [:idea/update-field id :size s]))]
+        (tags-editor
+         {:current-tags tags
+          :all-mru-tags mru-tags
+          :tag-colors tag-colors
+          :input-val idea-tag-input
+          :dropdown-id :idea-tags
+          :open-dropdown open-dropdown
+          :on-focus [:idea/pin-editor]
+          :on-blur [:idea/unpin-editor]
+          :on-add (fn [tag] [:idea/add-tag id tag])
+          :on-remove (fn [tag] [:idea/remove-tag id tag])
+          :on-input (fn [val] [:idea/set-tag-input val])
+          :on-keydown (fn [k] [:idea/tag-keydown id k])})
+        [:div.idea-editor-footer
+         [:div.editor-footer-left
+          [:button.btn.btn-danger-ghost.btn-sm
+           {:type "button"
+            :on {:click [[:event/stop-propagation] [:idea/delete id]]}}
+           (icon-trash)
+           [:span "Delete"]]
+          [:button.btn.btn-ghost.btn-sm.btn-move-to-stream
+           {:type "button"
+            :title "Schedule on Today in the main stream"
+            :on {:click [[:event/stop-propagation] [:idea/move-to-stream id today]]}}
+           (icon-arrow-left)
+           [:span "Today"]]
+          (when (> total-count 1)
+            [:div.reorder-group
+             [:button.icon-btn.btn-xs
+              {:type "button"
+               :disabled (not can-up?)
+               :title "Move idea up"
+               :on {:click [[:event/stop-propagation] [:idea/move-direction id :up]]}}
+              (icon-arrow-up)]
+             [:button.icon-btn.btn-xs
+              {:type "button"
+               :disabled (not can-down?)
+               :title "Move idea down"
+               :on {:click [[:event/stop-propagation] [:idea/move-direction id :down]]}}
+              (icon-arrow-down)]])]
+         [:button.btn.btn-ghost.btn-sm
+          {:type "button"
+           :on {:click [[:event/stop-propagation] [:entry/close-editor]]}}
+          "Done"]]])]))
+
+(defn- aspirational-panel [state mru-tags read-only?]
+  (let [{:keys [ideas active-tags editing-idea-id dragging-id dragging-idea-id
+                drag-over-idea-id drag-over-ideas-panel? idea-composer
+                tag-colors idea-tag-input open-dropdown today]} state
+        visible (model/visible-ideas ideas {:active-tags active-tags})
+        total (count visible)
+        dragging-from-stream? (and (not read-only?) (some? dragging-id))]
+    [:aside.ideas-panel
+     {:aria-label "Aspirational project ideas"
+      :class [(when drag-over-ideas-panel? "is-drop-target")
+              (when dragging-from-stream? "is-receiving-stream-drag")]
+      :on (if read-only?
+            {}
+            {:dragover [[:event/prevent-default] [:ideas/drag-over-panel]]
+             :dragleave [[:ideas/drag-leave-panel]]
+             :drop [[:event/prevent-default] [:ideas/drop-on-panel]]})}
+     [:div.ideas-panel-header
+      [:div.ideas-panel-title-group
+       (icon-sparkle)
+       [:h2.ideas-panel-title "Aspirational"]
+       [:span.ideas-count-pill (str total)]]
+      [:button.btn.btn-secondary.btn-sm.ideas-add-btn
+       {:type "button"
+        :disabled read-only?
+        :title (when read-only? "Connect to Google Sheets to add ideas")
+        :on {:click [[:event/stop-propagation] [:idea/open-composer]]}}
+       (icon-plus)
+       [:span "Idea"]]]
+
+     (when (or drag-over-ideas-panel? dragging-from-stream?)
+       [:div.ideas-drop-banner
+        {:class (when drag-over-ideas-panel? "is-active")}
+        "Drop here to move to Aspirational (removes date/time)"])
+
+     (when (and idea-composer (not read-only?))
+       (idea-composer-card idea-composer mru-tags tag-colors open-dropdown))
+
+     (if (empty? visible)
+       [:div.ideas-empty
+        (if (seq active-tags)
+          "No aspirational ideas match the selected tags."
+          "Collect dateless project ideas here. Drag any entry over from your stream or click + Idea.")]
+       [:div.ideas-stack
+        (map-indexed
+         (fn [idx idea]
+           (idea-card idea {:idx idx
+                            :total-count total
+                            :is-editing? (= editing-idea-id (:id idea))
+                            :read-only? read-only?
+                            :dragging-idea-id dragging-idea-id
+                            :drag-over-idea-id drag-over-idea-id
+                            :active-tags active-tags
+                            :tag-colors tag-colors
+                            :mru-tags mru-tags
+                            :idea-tag-input idea-tag-input
+                            :open-dropdown open-dropdown
+                            :today today}))
+         visible)])]))
+
 ;; --- Toast Notification ---
 
 (defn- toast-banner [toast]
@@ -1491,10 +1844,30 @@
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/undo-delete]]}}
         "Undo"])
+     (when (:undo-delete-idea? toast)
+       [:button.toast-action
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:ui/undo-delete-idea]]}}
+        "Undo"])
+     (when (:undo-end-series? toast)
+       [:button.toast-action
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:ui/undo-end-series]]}}
+        "Undo"])
      (when (:undo-move? toast)
        [:button.toast-action
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/undo-move]]}}
+        "Undo"])
+     (when (:undo-move-to-ideas? toast)
+       [:button.toast-action
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:ui/undo-move-to-ideas]]}}
+        "Undo"])
+     (when (:undo-move-to-stream? toast)
+       [:button.toast-action
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:ui/undo-move-to-stream]]}}
         "Undo"])
      (when-let [tid (:undo-task-id toast)]
        [:button.toast-action
@@ -1510,7 +1883,8 @@
 ;; --- Main Schedule View ---
 
 (defn schedule-view [state]
-  (let [mru-tags (model/sorted-tags-by-mru (:entries state) (:tag-mru state))
+  (let [read-only? (model/read-only? state)
+        mru-tags (model/sorted-tags-by-mru (:entries state) (:tag-mru state) (:ideas state))
         feed-opts {:today (:today state)
                    :window-before (:window-before state)
                    :window-after (:window-after state)
@@ -1528,38 +1902,70 @@
                                             :active-tags (:active-tags state)
                                             :animating-completed (:animating-completed state)})
         past-days (filter :past? days)
-        from-today-days (remove :past? days)]
+        from-today-days (remove :past? days)
+        active-pane (or (:active-mobile-pane state) :stream)
+        ideas-count (count (model/visible-ideas (:ideas state) {:active-tags (:active-tags state)}))]
     [:div.app-shell
-     {:class (when (:android-mode? state) "is-android-app")
+     {:class [(when (:android-mode? state) "is-android-app")
+              (when read-only? "is-read-only")]
       :on {:click [[:entry/close-editor]]}}
-     (header-bar state mru-tags)
+     (header-bar state mru-tags read-only?)
+     (read-only-banner state)
 
-     [:main.feed-container
-      [:div.feed-edge-control.edge-top
-       [:button.btn.btn-subtle
-        {:type "button"
-         :on {:click [[:event/stop-propagation] [:ui/load-earlier-days]]}}
-        (if (pos? earlier-count)
-          (str "↑ Load earlier days (" earlier-count " earlier)")
-          "↑ Load earlier days")]]
+     ;; Mobile / Android swipeable pane indicator bar
+     [:div.mobile-pane-switcher
+      {:role "tablist"
+       :aria-label "Switch between Stream and Aspirational ideas"
+       :on {:click [[:event/stop-propagation]]}}
+      [:button.mobile-pane-tab
+       {:type "button"
+        :role "tab"
+        :aria-selected (if (= active-pane :stream) "true" "false")
+        :class (when (= active-pane :stream) "is-active")
+        :on {:click [[:event/stop-propagation] [:ui/set-mobile-pane :stream]]}}
+       "Stream"]
+      [:button.mobile-pane-tab
+       {:type "button"
+        :role "tab"
+        :aria-selected (if (= active-pane :ideas) "true" "false")
+        :class (when (= active-pane :ideas) "is-active")
+        :on {:click [[:event/stop-propagation] [:ui/set-mobile-pane :ideas]]}}
+       [:span "Aspirational"]
+       (when (pos? ideas-count)
+         [:span.mobile-pane-count (str ideas-count)])]]
 
-      [:div.schedule-feed
-       (for [day past-days]
-         (day-row day state mru-tags))
-       (when (seq overdue-tasks)
-         (overdue-section overdue-tasks state mru-tags))
-       (for [day from-today-days]
-         (day-row day state mru-tags))]
+     [:div.workspace-viewport
+      {:class (if (= active-pane :ideas) "is-pane-ideas" "is-pane-stream")}
+      [:div.workspace-track
+       [:main.feed-container
+        [:div.feed-edge-control.edge-top
+         [:button.btn.btn-subtle
+          {:type "button"
+           :on {:click [[:event/stop-propagation] [:ui/load-earlier-days]]}}
+          (if (pos? earlier-count)
+            (str "↑ Load earlier days (" earlier-count " earlier)")
+            "↑ Load earlier days")]]
 
-      [:div.feed-edge-control.edge-bottom
-       [:button.btn.btn-subtle
-        {:type "button"
-         :on {:click [[:event/stop-propagation] [:ui/load-later-days]]}}
-        (if (pos? later-count)
-          (str "↓ Load later days (" later-count " later)")
-          "↓ Load later days")]]]
+        [:div.schedule-feed
+         (for [day past-days]
+           (day-row day state mru-tags read-only?))
+         (when (seq overdue-tasks)
+           (overdue-section overdue-tasks state mru-tags read-only?))
+         (for [day from-today-days]
+           (day-row day state mru-tags read-only?))]
 
-     (modal-composer (:composer state) mru-tags (:tag-colors state) (:open-dropdown state))
+        [:div.feed-edge-control.edge-bottom
+         [:button.btn.btn-subtle
+          {:type "button"
+           :on {:click [[:event/stop-propagation] [:ui/load-later-days]]}}
+          (if (pos? later-count)
+            (str "↓ Load later days (" later-count " later)")
+            "↓ Load later days")]]]
+
+       (aspirational-panel state mru-tags read-only?)]]
+
+     (when-not read-only?
+       (modal-composer (:composer state) mru-tags (:tag-colors state) (:open-dropdown state)))
      (gtasks-import-modal (:tasks-import state))
      (gcal-import-modal (:calendar-import state))
      (toast-banner (:toast state))]))

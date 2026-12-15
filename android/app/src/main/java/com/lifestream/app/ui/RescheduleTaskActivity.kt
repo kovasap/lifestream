@@ -3,11 +3,11 @@ package com.lifestream.app.ui
 import android.os.Bundle
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.NotificationManagerCompat
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.lifestream.app.R
 import com.lifestream.app.data.LifestreamRepository
 import com.lifestream.app.notifications.NotificationPlanner
+import com.lifestream.app.notifications.NotificationReceiver
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -44,7 +44,7 @@ class RescheduleTaskActivity : AppCompatActivity() {
                 val repo = LifestreamRepository(applicationContext)
                 repo.rescheduleEntry(entryId, chosen.targetDate.toString())
                 if (notifId != -1) {
-                    NotificationManagerCompat.from(this).cancel(notifId)
+                    NotificationReceiver.cancelTaskNotification(this, notifId)
                 }
                 Toast.makeText(
                     this,

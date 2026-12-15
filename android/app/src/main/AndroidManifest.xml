@@ -57,6 +57,26 @@
             android:exported="false"
             android:permission="android.permission.BIND_REMOTEVIEWS" />
 
+        <!-- Home Screen Aspirational Ideas Widget -->
+        <receiver
+            android:name=".widget.AspirationalWidgetProvider"
+            android:exported="true"
+            android:label="@string/aspirational_widget_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.lifestream.app.ASPIRATIONAL_WIDGET_REFRESH" />
+                <action android:name="com.lifestream.app.ASPIRATIONAL_WIDGET_ITEM_CLICK" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/aspirational_widget_info" />
+        </receiver>
+
+        <service
+            android:name=".widget.AspirationalWidgetService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
         <!-- Notifications & Alarms -->
         <receiver
             android:name=".notifications.NotificationReceiver"
