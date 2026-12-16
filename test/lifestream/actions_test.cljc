@@ -476,3 +476,36 @@
       (is (true? (:completed (model/find-entry (:entries s2) "t1"))))
       (is (true? (:completed (model/find-entry (:entries s2) "t2"))))
       (is (true? (:dirty? s2))))))
+
+(deftest ideas-panel-collapse-position-and-settings-sheet-test
+  (testing "toggling collapse and left/right position updates prefs and syncs to Google Sheet Settings tab"
+    (let [s0 (assoc (actions/initial-state {:today "2026-12-15" :client-id "cid-1"})
+                    :storage-mode :google
+                    :auth-status :ready
+                    :access-token "tok"
+                    :spreadsheet-id "sheet-1"
+                    :sync-status :synced)
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:ui/toggle-ideas-panel-position])
+          {s2 :state eff2 :effects} (actions/plan-action s1 [:ui/toggle-ideas-panel-collapsed])
+          ;; Loading settings from Google Sheet restores saved position & collapsed state
+          {s-loaded :state eff-loaded :effects}
+          (actions/plan-action s0 [:sheet/loaded {:spreadsheet-id "sheet-1"
+                                                  :sheet-title "Entries"
+                                                  :entries []
+                                                  :row-count 1
+                                                  :settings-sheet-title "Settings"
+                                                  :settings {"ideas_panel_position" {:value "left" :updated-at "2026-12-15T12:00:00Z"}
+                                                             "ideas_panel_collapsed" {:value "true" :updated-at "2026-12-15T12:00:00Z"}}
+                                                  :settings-row-count 3}])]
+      (is (= :right (:ideas-panel-position s0)))
+      (is (false? (:ideas-panel-collapsed? s0)))
+      (is (= :left (:ideas-panel-position s1)))
+      (is (= "left" (get-in (:sheet-settings s1) ["ideas_panel_position" :value])))
+      (is (some #(= [:effect/sync-settings] %) eff1))
+      (is (some #(= :effect/save-prefs (first %)) eff1))
+      (is (true? (:ideas-panel-collapsed? s2)))
+      (is (= "true" (get-in (:sheet-settings s2) ["ideas_panel_collapsed" :value])))
+      (is (some #(= [:effect/sync-settings] %) eff2))
+      (is (= :left (:ideas-panel-position s-loaded)))
+      (is (true? (:ideas-panel-collapsed? s-loaded)))
+      (is (some #(= :effect/save-prefs (first %)) eff-loaded)))))

@@ -113,6 +113,30 @@
    [:path {:d "M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2"
            :stroke "currentColor" :stroke-width "1.4" :stroke-linecap "round"}]])
 
+(defn- icon-chevron-left []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M10 3.75L5.75 8 10 12.25"
+           :stroke "currentColor" :stroke-width "1.6" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
+(defn- icon-chevron-right []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M6 3.75L10.25 8 6 12.25"
+           :stroke "currentColor" :stroke-width "1.6" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
+(defn- icon-panel-left []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:rect {:x "2" :y "2.75" :width "12" :height "10.5" :rx "1.75"
+           :stroke "currentColor" :stroke-width "1.35"}]
+   [:path {:d "M6 2.75v10.5" :stroke "currentColor" :stroke-width "1.35"}]
+   [:rect {:x "3.3" :y "4.1" :width "1.5" :height "7.8" :rx "0.5" :fill "currentColor"}]])
+
+(defn- icon-panel-right []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:rect {:x "2" :y "2.75" :width "12" :height "10.5" :rx "1.75"
+           :stroke "currentColor" :stroke-width "1.35"}]
+   [:path {:d "M10 2.75v10.5" :stroke "currentColor" :stroke-width "1.35"}]
+   [:rect {:x "11.2" :y "4.1" :width "1.5" :height "7.8" :rx "0.5" :fill "currentColor"}]])
+
 ;; --- Auth / Onboarding Screen ---
 
 (defn auth-view [state]
@@ -327,9 +351,7 @@
   (let [{:keys [active-tags tag-filter-open? tag-colors color-picker-tag]} state
         active-count (count active-tags)]
     [:div.tag-filter-wrap
-     {:on {:click [[:event/stop-propagation]]
-           :mouseenter [[:ui/open-tag-filter-menu]]
-           :mouseleave [[:ui/close-tag-filter-menu]]}}
+     {:on {:click [[:event/stop-propagation]]}}
      [:button.btn.btn-secondary.btn-sm.tag-filter-btn
       {:type "button"
        :class (when (pos? active-count) "is-filtered")
@@ -586,9 +608,7 @@
                        "Does not repeat"
                        (dates/format-recurrence-label recurrence))]
     [:div.hover-dropdown.recurrence-dropdown
-     {:on {:click [[:event/stop-propagation]]
-           :mouseenter [[:ui/open-dropdown dropdown-id]]
-           :mouseleave [[:ui/close-dropdown dropdown-id]]}}
+     {:on {:click [[:event/stop-propagation]]}}
      [:button.meta-input.dropdown-trigger.recurrence-select
       {:type "button"
        :aria-label "Repeat"
@@ -642,9 +662,7 @@
      [:div.tags-editor-controls
       (when (seq available-tags)
         [:div.hover-dropdown.tag-select-dropdown
-         {:on {:click [[:event/stop-propagation]]
-               :mouseenter [[:ui/open-dropdown dropdown-id]]
-               :mouseleave [[:ui/close-dropdown dropdown-id]]}}
+         {:on {:click [[:event/stop-propagation]]}}
          [:button.meta-input.dropdown-trigger.tag-select
           {:type "button"
            :aria-label "Add existing tag"
@@ -684,18 +702,22 @@
 ;; --- Floating Side Inspector Panel (Appears to the Right of Hovered Entry) ---
 
 (defn- entry-side-panel
-  [entry {:keys [obs-index obs-count mru-tags tag-colors entry-tag-input open-dropdown]}]
+  [entry {:keys [obs-index obs-count mru-tags tag-colors entry-tag-input open-dropdown ideas-panel-position]}]
   (let [{:keys [id type date time tags recurrence display-date]} entry
         rec-supported? (model/recurrence-supported? type)
         can-up? (and (= type :observation) (number? obs-index) (> obs-index 0))
-        can-down? (and (= type :observation) (number? obs-index) (< obs-index (dec (or obs-count 0))))]
+        can-down? (and (= type :observation) (number? obs-index) (< obs-index (dec (or obs-count 0))))
+        panel-side-class (if (= :left (model/normalize-ideas-panel-position ideas-panel-position))
+                           "is-side-right"
+                           "is-side-left")]
     [:div.entry-side-panel-bridge
-     {:on {:click [[:event/stop-propagation]]}}
+     {:class panel-side-class
+      :on {:click [[:event/stop-propagation]]}}
      [:div.entry-side-panel
       {:class (str "entry-" (name type))
        :role "region"
        :aria-label "Entry options"
-       :on {:click [[:event/stop-propagation]]}}
+       :on {:click [[:event/stop-propagation] [:ui/close-dropdown nil]]}}
       [:div.side-panel-section
        (type-pills type (fn [t] [:entry/update-field id :type t]))]
 
@@ -790,7 +812,7 @@
 (defn- entry-row-card
   [entry {:keys [is-editing? read-only? obs-index obs-count dragging-id drag-over-id
                  animating-completed animating-moved active-tags tag-colors
-                 mru-tags entry-tag-input open-dropdown]}]
+                 mru-tags entry-tag-input open-dropdown ideas-panel-position]}]
   (let [{:keys [id type time text tags recurrence display-date display-completed?
                 occurrence-key orig-occurrence-key overdue? overdue-source-date]} entry
         occ-key (or occurrence-key id)
@@ -862,22 +884,27 @@
         [:div.entry-leading.obs-leading
          [:span.obs-bullet]])
 
-      ;; Entry text — switches cleanly to same-size auto-growing inline textarea on hover!
+      ;; Entry text — CSS Grid sizer guarantees 0px height/width shift on hover!
       [:div.entry-content
        (if editing-active?
-         [:textarea.inline-entry-textarea
-          {:replicant/key (str "inline-ta-" occ-key)
-           :rows 1
-           :placeholder (case type
-                          :event "What's happening?"
-                          :task "What needs to be done?"
-                          "Write an observation…")
-           :value (or text "")
-           :replicant/on-mount [[:dom/focus-end :dom/node]]
-           :on {:click [[:event/stop-propagation]]
-                :input [[:entry/update-field id :text :event/target.value]
-                        [:dom/auto-resize :dom/node]]
-                :keydown [[:entry/editor-keydown :event/key :event/meta-or-ctrl?]]}}]
+         [:div.entry-text-stack
+          [:div.entry-text.is-sizer {:aria-hidden "true"}
+           (cond
+             (str/blank? text) "\u00A0"
+             (str/ends-with? text "\n") (str text "\u200B")
+             :else text)]
+          [:textarea.inline-entry-textarea
+           {:replicant/key (str "inline-ta-" occ-key)
+            :rows 1
+            :placeholder (case type
+                           :event "What's happening?"
+                           :task "What needs to be done?"
+                           "Write an observation…")
+            :value (or text "")
+            :replicant/on-mount [[:dom/focus-end :dom/node]]
+            :on {:click [[:event/stop-propagation]]
+                 :input [[:entry/update-field id :text :event/target.value]]
+                 :keydown [[:entry/editor-keydown :event/key :event/meta-or-ctrl?]]}}]]
          [:div.entry-text
           (if (str/blank? text)
             [:span.entry-placeholder (if read-only? "(Empty entry)" "(Empty entry — hover to type)")]
@@ -902,33 +929,38 @@
               :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter tag]]}}
              tag])])]
 
-      ;; Subtle trailing controls for observation ordering (when not hovered)
-      (when (and multi-obs? (not editing-active?) (not read-only?))
+      ;; Keep observation reorder controls mounted (visually hidden when editing) so entry-content width never shifts
+      (when (and multi-obs? (not read-only?))
         [:div.entry-actions
-         {:on {:click [[:event/stop-propagation]]}}
+         {:class (when editing-active? "is-hidden-while-editing")
+          :aria-hidden (when editing-active? "true")
+          :on {:click [[:event/stop-propagation]]}}
          [:button.icon-btn.btn-xs
           {:type "button"
-           :disabled (not can-up?)
+           :disabled (or editing-active? (not can-up?))
+           :tabIndex (when editing-active? -1)
            :title "Move up"
            :aria-label "Move observation up"
            :on {:click [[:event/stop-propagation] [:entry/move-observation id :up]]}}
           (icon-arrow-up)]
          [:button.icon-btn.btn-xs
           {:type "button"
-           :disabled (not can-down?)
+           :disabled (or editing-active? (not can-down?))
+           :tabIndex (when editing-active? -1)
            :title "Move down"
            :aria-label "Move observation down"
            :on {:click [[:event/stop-propagation] [:entry/move-observation id :down]]}}
           (icon-arrow-down)]])]
 
-     ;; Floating inspector panel positioned to the right of the hovered entry
+     ;; Floating inspector panel positioned on the opposite side of the Aspirational list
      (when (and editing-active? (nil? dragging-id))
        (entry-side-panel entry {:obs-index obs-index
                                 :obs-count obs-count
                                 :mru-tags mru-tags
                                 :tag-colors tag-colors
                                 :entry-tag-input entry-tag-input
-                                :open-dropdown open-dropdown}))]))
+                                :open-dropdown open-dropdown
+                                :ideas-panel-position ideas-panel-position}))]))
 
 ;; --- Inline & Modal Composer ---
 
@@ -938,7 +970,7 @@
     [:div.composer-card
      {:class [(str "entry-" (name type))
               (when modal? "is-modal")]
-      :on {:click [[:event/stop-propagation]]}}
+      :on {:click [[:event/stop-propagation] [:ui/close-dropdown nil]]}}
      [:div.editor-top-row
       (type-pills type (fn [t] [:composer/update-field :type t]))
       [:div.editor-meta-inputs
@@ -1529,7 +1561,8 @@
                                  :drag-over-id drag-over-id
                                  :animating-completed animating-completed
                                  :animating-moved animating-moved
-                                 :active-tags active-tags})))])
+                                 :active-tags active-tags
+                                 :ideas-panel-position (:ideas-panel-position state)})))])
 
        (when inline-composer?
          (composer-card composer mru-tags tag-colors open-dropdown false))
@@ -1580,7 +1613,8 @@
                                :drag-over-id drag-over-id
                                :animating-completed animating-completed
                                :animating-moved animating-moved
-                               :active-tags active-tags})))]]]]))
+                               :active-tags active-tags
+                               :ideas-panel-position (:ideas-panel-position state)})))]]]]))
 
 ;; --- Aspirational Project Ideas Panel (Dateless, Sized, Manually Orderable) ---
 
@@ -1605,7 +1639,7 @@
   (let [sz (model/normalize-idea-size size)]
     [:div.idea-composer-card
      {:class (str "size-" (name sz))
-      :on {:click [[:event/stop-propagation]]}}
+      :on {:click [[:event/stop-propagation] [:ui/close-dropdown nil]]}}
      [:div.idea-composer-top
       [:span.idea-size-field-label "Size"]
       (size-pills sz (fn [s] [:idea/composer-update :size s]))]
@@ -1725,7 +1759,7 @@
           (icon-arrow-down)]])]
      (when (and editing-active? (nil? dragging-idea-id))
        [:div.idea-editor-drawer
-        {:on {:click [[:event/stop-propagation]]}}
+        {:on {:click [[:event/stop-propagation] [:ui/close-dropdown nil]]}}
         [:div.idea-editor-row
          [:span.idea-size-field-label "Size"]
          (size-pills sz (fn [s] [:idea/update-field id :size s]))]
@@ -1777,61 +1811,101 @@
 (defn- aspirational-panel [state mru-tags read-only?]
   (let [{:keys [ideas active-tags editing-idea-id dragging-id dragging-idea-id
                 drag-over-idea-id drag-over-ideas-panel? idea-composer
-                tag-colors idea-tag-input open-dropdown today]} state
+                tag-colors idea-tag-input open-dropdown today android-mode?
+                ideas-panel-position ideas-panel-collapsed?]} state
         visible (model/visible-ideas ideas {:active-tags active-tags})
         total (count visible)
-        dragging-from-stream? (and (not read-only?) (some? dragging-id))]
+        pos (model/normalize-ideas-panel-position ideas-panel-position)
+        on-left? (= pos :left)
+        collapsed? (and (not android-mode?) (boolean ideas-panel-collapsed?))
+        dragging-from-stream? (and (not read-only?) (some? dragging-id))
+        dnd-handlers (if read-only?
+                       {}
+                       {:dragover [[:event/prevent-default] [:ideas/drag-over-panel]]
+                        :dragleave [[:ideas/drag-leave-panel]]
+                        :drop [[:event/prevent-default] [:ideas/drop-on-panel]]})]
     [:aside.ideas-panel
      {:aria-label "Aspirational project ideas"
       :class [(when drag-over-ideas-panel? "is-drop-target")
-              (when dragging-from-stream? "is-receiving-stream-drag")]
-      :on (if read-only?
-            {}
-            {:dragover [[:event/prevent-default] [:ideas/drag-over-panel]]
-             :dragleave [[:ideas/drag-leave-panel]]
-             :drop [[:event/prevent-default] [:ideas/drop-on-panel]]})}
-     [:div.ideas-panel-header
-      [:div.ideas-panel-title-group
-       (icon-sparkle)
-       [:h2.ideas-panel-title "Aspirational"]
-       [:span.ideas-count-pill (str total)]]
-      [:button.btn.btn-secondary.btn-sm.ideas-add-btn
-       {:type "button"
-        :disabled read-only?
-        :title (when read-only? "Connect to Google Sheets to add ideas")
-        :on {:click [[:event/stop-propagation] [:idea/open-composer]]}}
-       (icon-plus)
-       [:span "Idea"]]]
+              (when dragging-from-stream? "is-receiving-stream-drag")
+              (when collapsed? "is-collapsed")
+              (if on-left? "is-pos-left" "is-pos-right")]
+      :on (cond-> dnd-handlers
+            collapsed? (assoc :click [[:event/stop-propagation] [:ui/toggle-ideas-panel-collapsed]]))}
+     (if collapsed?
+       [:div.ideas-collapsed-rail
+        [:button.icon-btn.ideas-expand-btn
+         {:type "button"
+          :title "Expand Aspirational panel"
+          :aria-label "Expand Aspirational panel"
+          :on {:click [[:event/stop-propagation] [:ui/toggle-ideas-panel-collapsed]]}}
+         (if on-left? (icon-chevron-right) (icon-chevron-left))]
+        [:span.ideas-rail-sparkle (icon-sparkle)]
+        [:span.ideas-count-pill (str total)]
+        [:span.ideas-rail-label "Aspirational"]
+        [:button.icon-btn.ideas-rail-pos-btn
+         {:type "button"
+          :title (if on-left? "Move Aspirational panel to right" "Move Aspirational panel to left")
+          :aria-label (if on-left? "Move Aspirational panel to right" "Move Aspirational panel to left")
+          :on {:click [[:event/stop-propagation] [:ui/toggle-ideas-panel-position]]}}
+         (if on-left? (icon-panel-right) (icon-panel-left))]]
+       [:div.ideas-panel-body
+        [:div.ideas-panel-header
+         [:div.ideas-panel-title-group
+          (icon-sparkle)
+          [:h2.ideas-panel-title "Aspirational"]
+          [:span.ideas-count-pill (str total)]]
+         [:div.ideas-panel-header-actions
+          [:button.btn.btn-secondary.btn-sm.ideas-add-btn
+           {:type "button"
+            :disabled read-only?
+            :title (when read-only? "Connect to Google Sheets to add ideas")
+            :on {:click [[:event/stop-propagation] [:idea/open-composer]]}}
+           (icon-plus)
+           [:span "Idea"]]
+          [:div.ideas-panel-desktop-controls
+           [:button.icon-btn.ideas-pos-btn
+            {:type "button"
+             :title (if on-left? "Move panel to right" "Move panel to left")
+             :aria-label (if on-left? "Move Aspirational panel to right" "Move Aspirational panel to left")
+             :on {:click [[:event/stop-propagation] [:ui/toggle-ideas-panel-position]]}}
+            (if on-left? (icon-panel-right) (icon-panel-left))]
+           [:button.icon-btn.ideas-collapse-btn
+            {:type "button"
+             :title "Collapse Aspirational panel"
+             :aria-label "Collapse Aspirational panel"
+             :on {:click [[:event/stop-propagation] [:ui/toggle-ideas-panel-collapsed]]}}
+            (if on-left? (icon-chevron-left) (icon-chevron-right))]]]]
 
-     (when (or drag-over-ideas-panel? dragging-from-stream?)
-       [:div.ideas-drop-banner
-        {:class (when drag-over-ideas-panel? "is-active")}
-        "Drop here to move to Aspirational (removes date/time)"])
+        (when (or drag-over-ideas-panel? dragging-from-stream?)
+          [:div.ideas-drop-banner
+           {:class (when drag-over-ideas-panel? "is-active")}
+           "Drop here to move to Aspirational (removes date/time)"])
 
-     (when (and idea-composer (not read-only?))
-       (idea-composer-card idea-composer mru-tags tag-colors open-dropdown))
+        (when (and idea-composer (not read-only?))
+          (idea-composer-card idea-composer mru-tags tag-colors open-dropdown))
 
-     (if (empty? visible)
-       [:div.ideas-empty
-        (if (seq active-tags)
-          "No aspirational ideas match the selected tags."
-          "Collect dateless project ideas here. Drag any entry over from your stream or click + Idea.")]
-       [:div.ideas-stack
-        (map-indexed
-         (fn [idx idea]
-           (idea-card idea {:idx idx
-                            :total-count total
-                            :is-editing? (= editing-idea-id (:id idea))
-                            :read-only? read-only?
-                            :dragging-idea-id dragging-idea-id
-                            :drag-over-idea-id drag-over-idea-id
-                            :active-tags active-tags
-                            :tag-colors tag-colors
-                            :mru-tags mru-tags
-                            :idea-tag-input idea-tag-input
-                            :open-dropdown open-dropdown
-                            :today today}))
-         visible)])]))
+        (if (empty? visible)
+          [:div.ideas-empty
+           (if (seq active-tags)
+             "No aspirational ideas match the selected tags."
+             "Collect dateless project ideas here. Drag any entry over from your stream or click + Idea.")]
+          [:div.ideas-stack
+           (map-indexed
+            (fn [idx idea]
+              (idea-card idea {:idx idx
+                               :total-count total
+                               :is-editing? (= editing-idea-id (:id idea))
+                               :read-only? read-only?
+                               :dragging-idea-id dragging-idea-id
+                               :drag-over-idea-id drag-over-idea-id
+                               :active-tags active-tags
+                               :tag-colors tag-colors
+                               :mru-tags mru-tags
+                               :idea-tag-input idea-tag-input
+                               :open-dropdown open-dropdown
+                               :today today}))
+            visible)])])]))
 
 ;; --- Toast Notification ---
 
@@ -1937,6 +2011,10 @@
      [:div.workspace-viewport
       {:class (if (= active-pane :ideas) "is-pane-ideas" "is-pane-stream")}
       [:div.workspace-track
+       {:class [(when (= :left (model/normalize-ideas-panel-position (:ideas-panel-position state)))
+                  "is-ideas-left")
+                (when (and (not (:android-mode? state)) (:ideas-panel-collapsed? state))
+                  "is-ideas-collapsed")]}
        [:main.feed-container
         [:div.feed-edge-control.edge-top
          [:button.btn.btn-subtle

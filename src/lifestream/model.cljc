@@ -45,6 +45,16 @@
 (def ideas-sheet-headers
   ["text" "size" "tags" "order" "id" "created_at" "updated_at"])
 
+(def settings-sheet-headers
+  ["key" "value" "updated_at"])
+
+(defn normalize-ideas-panel-position [v]
+  (let [s (cond
+            (keyword? v) (str/lower-case (name v))
+            (string? v) (str/lower-case (str/trim v))
+            :else "")]
+    (if (= s "left") :left :right)))
+
 (def tag-color-palette
   [:blue :emerald :amber :rose :purple :teal :orange :slate])
 
@@ -652,7 +662,10 @@
                                        (or (not= (:type e) :task)
                                            (not hide-completed?)
                                            (not (:display-completed? e))
-                                           (= (:id e) editing-id)
+                                           (= (:occurrence-key e) editing-occ-key)
+                                           (and (nil? editing-occ-key)
+                                                (= (:id e) editing-id)
+                                                (not (:virtual-occurrence? e)))
                                            (contains? animating-completed (:occurrence-key e))))))
               day-items (vec (sort-by day-item-sort-key (concat base-items rec-items)))
               observations (vec (filter #(= (:type %) :observation) day-items))
@@ -1959,3 +1972,79 @@
 
             :else nil)))
       all-ids))))
+
+;; --- Synced Settings Tab ("Settings": key | value | updated_at) ---
+
+(defn settings-header-row? [row]
+  (when (sequential? row)
+    (let [names (set (keep normalize-header-name row))]
+      (and (contains? names "key")
+           (contains? names "value")))))
+
+(defn rows->settings
+  "Parses rows from the Settings Google Sheet tab into a map of
+   {key-str {:value val-str :updated-at ts-str}}."
+  [rows]
+  (if (empty? rows)
+    {}
+    (let [first-row (first rows)
+          has-header? (settings-header-row? first-row)
+          header-idx (if has-header?
+                       (build-header-index first-row)
+                       (build-header-index settings-sheet-headers))
+          data-rows (if has-header? (rest rows) rows)
+          k-idx (get header-idx "key" 0)
+          v-idx (get header-idx "value" 1)
+          u-idx (get header-idx "updated_at" 2)]
+      (reduce
+       (fn [acc row]
+         (if (sequential? row)
+           (let [k (str/trim (str (or (when (< k-idx (count row)) (nth row k-idx)) "")))
+                 v (str/trim (str (or (when (< v-idx (count row)) (nth row v-idx)) "")))
+                 u (str/trim (str (or (when (< u-idx (count row)) (nth row u-idx)) "")))]
+             (if (str/blank? k)
+               acc
+               (assoc acc k {:value v :updated-at u})))
+           acc))
+       {}
+       data-rows))))
+
+(defn settings->rows
+  "Converts a settings map {key-str {:value val-str :updated-at ts-str}} into sorted
+   spreadsheet rows with the canonical header row first."
+  [settings-map]
+  (into [settings-sheet-headers]
+        (for [k (sort (keys settings-map))
+              :let [{:keys [value updated-at]} (get settings-map k)]
+              :when (not (str/blank? (str k)))]
+          [(str k) (str (or value "")) (str (or updated-at ""))])))
+
+(defn settings-map->ui-prefs
+  "Extracts typed UI preferences from a parsed Settings sheet map (only keys present in the sheet)."
+  [settings-map]
+  (let [pos-entry (get settings-map "ideas_panel_position")
+        col-entry (get settings-map "ideas_panel_collapsed")]
+    (cond-> {}
+      pos-entry
+      (assoc :ideas-panel-position (normalize-ideas-panel-position (:value pos-entry)))
+      col-entry
+      (assoc :ideas-panel-collapsed? (parse-bool (:value col-entry))))))
+
+(defn merge-settings
+  "Per-key merge of Settings sheet maps {key {:value :updated-at}}."
+  [local remote]
+  (let [l-map (or local {})
+        r-map (or remote {})
+        all-keys (set/union (set (keys l-map)) (set (keys r-map)))]
+    (reduce
+     (fn [acc k]
+       (let [l (get l-map k)
+             r (get r-map k)]
+         (assoc acc k
+                (cond
+                  (and l r)
+                  (if (newer-timestamp? (:updated-at l) (:updated-at r)) l r)
+                  l l
+                  :else r))))
+     {}
+     all-keys)))

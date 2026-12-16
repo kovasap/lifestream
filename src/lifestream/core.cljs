@@ -242,6 +242,8 @@
       (reset! state (actions/initial-state
                      {:client-id client-id
                       :hide-completed? (:hide-completed? prefs)
+                      :ideas-panel-position (:ideas-panel-position prefs)
+                      :ideas-panel-collapsed? (:ideas-panel-collapsed? prefs)
                       :android-mode? android?
                       :offline? (false? (.-onLine js/navigator))
                       :tag-mru tag-mru

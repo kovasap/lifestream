@@ -8,6 +8,8 @@
 (def ^:private last-col "L")
 (def ^:private default-ideas-sheet-title "Aspirational")
 (def ^:private ideas-last-col "G")
+(def ^:private default-settings-sheet-title "Settings")
+(def ^:private settings-last-col "C")
 
 (def ^:private oauth-scopes
   "https://www.googleapis.com/auth/drive.file")
@@ -436,6 +438,110 @@
                        :majorDimension "ROWS"
                        :values [model/ideas-sheet-headers]}})))
 
+(defn- build-settings-styling-requests [sheet-id]
+  (let [grid (fn [r1 r2 c1 c2]
+               (cond-> {:sheetId sheet-id
+                        :startRowIndex r1
+                        :startColumnIndex c1
+                        :endColumnIndex c2}
+                 r2 (assoc :endRowIndex r2)))]
+    [{:updateSheetProperties
+      {:properties {:sheetId sheet-id
+                    :gridProperties {:frozenRowCount 1}}
+       :fields "gridProperties.frozenRowCount"}}
+     {:repeatCell
+      {:range (grid 0 1 0 3)
+       :cell {:userEnteredFormat
+              {:backgroundColor {:red 0.945 :green 0.961 :blue 0.976}
+               :textFormat {:bold true
+                            :fontSize 10
+                            :foregroundColor {:red 0.11 :green 0.098 :blue 0.09}}
+               :verticalAlignment "MIDDLE"
+               :borders {:bottom {:style "SOLID"
+                                  :color {:red 0.80 :green 0.82 :blue 0.85}}}}}
+       :fields "userEnteredFormat(backgroundColor,textFormat,verticalAlignment,borders)"}}
+     {:repeatCell
+      {:range (grid 1 nil 2 3)
+       :cell {:userEnteredFormat
+              {:textFormat {:foregroundColor {:red 0.45 :green 0.43 :blue 0.41}
+                            :fontSize 9}}}
+       :fields "userEnteredFormat.textFormat"}}
+     (col-width-req sheet-id 0 220)
+     (col-width-req sheet-id 1 160)
+     (col-width-req sheet-id 2 180)]))
+
+(defn- apply-settings-styling! [access-token spreadsheet-id sheet-id]
+  (if (nil? sheet-id)
+    (js/Promise.resolve nil)
+    (let [url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                   (js/encodeURIComponent spreadsheet-id)
+                   ":batchUpdate")]
+      (-> (api-fetch access-token url
+                     {:method "POST"
+                      :body {:requests (build-settings-styling-requests sheet-id)}})
+          (.catch (fn [_] nil))))))
+
+(defn- write-settings-header-row [access-token spreadsheet-id sheet-title]
+  (let [rng (a1-range sheet-title (str "A1:" settings-last-col "1"))
+        url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                 (js/encodeURIComponent spreadsheet-id)
+                 "/values/"
+                 (js/encodeURIComponent rng)
+                 "?valueInputOption=RAW")]
+    (api-fetch access-token url
+               {:method "PUT"
+                :body {:range rng
+                       :majorDimension "ROWS"
+                       :values [model/settings-sheet-headers]}})))
+
+(defn- add-settings-sheet! [access-token spreadsheet-id]
+  (let [url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                 (js/encodeURIComponent spreadsheet-id)
+                 ":batchUpdate")]
+    (-> (api-fetch access-token url
+                   {:method "POST"
+                    :body {:requests [{:addSheet {:properties {:title default-settings-sheet-title
+                                                               :gridProperties {:frozenRowCount 1}}}}]}})
+        (.then (fn [res]
+                 (let [props (get-in res [:replies 0 :addSheet :properties])
+                       sid (:sheetId props)
+                       title (or (:title props) default-settings-sheet-title)]
+                   (-> (write-settings-header-row access-token spreadsheet-id title)
+                       (.then (fn [_] (apply-settings-styling! access-token spreadsheet-id sid)))
+                       (.then (fn [_]
+                                {:settings-sheet-title title
+                                 :settings {}
+                                 :settings-row-count 1})))))))))
+
+(defn- load-settings-tab [access-token spreadsheet-id sheets]
+  (let [settings-sheet (some #(when (= (str/lower-case (or (get-in % [:properties :title]) ""))
+                                       (str/lower-case default-settings-sheet-title))
+                                %)
+                             sheets)]
+    (if-not settings-sheet
+      (add-settings-sheet! access-token spreadsheet-id)
+      (let [props (:properties settings-sheet)
+            title (or (:title props) default-settings-sheet-title)
+            sid (:sheetId props)
+            rng (a1-range title (str "A1:" settings-last-col))
+            vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                          (js/encodeURIComponent spreadsheet-id)
+                          "/values/"
+                          (js/encodeURIComponent rng))]
+        (-> (api-fetch access-token vals-url {})
+            (.then (fn [val-res]
+                     (let [rows (or (:values val-res) [])]
+                       (if (empty? rows)
+                         (-> (write-settings-header-row access-token spreadsheet-id title)
+                             (.then (fn [_] (apply-settings-styling! access-token spreadsheet-id sid)))
+                             (.then (fn [_]
+                                      {:settings-sheet-title title
+                                       :settings {}
+                                       :settings-row-count 1})))
+                         {:settings-sheet-title title
+                          :settings (model/rows->settings rows)
+                          :settings-row-count (count rows)})))))))))
+
 (defn- add-ideas-sheet! [access-token spreadsheet-id]
   (let [url (str "https://sheets.googleapis.com/v4/spreadsheets/"
                  (js/encodeURIComponent spreadsheet-id)
@@ -505,6 +611,8 @@
                            :sheets [{:properties {:title default-sheet-title
                                                   :gridProperties {:frozenRowCount 1}}}
                                     {:properties {:title default-ideas-sheet-title
+                                                  :gridProperties {:frozenRowCount 1}}}
+                                    {:properties {:title default-settings-sheet-title
                                                   :gridProperties {:frozenRowCount 1}}}]}})
         (.then (fn [sheet]
                  (let [sid (:spreadsheetId sheet)
@@ -513,12 +621,17 @@
                        sheet-id (:sheetId props)
                        ideas-props (get-in sheet [:sheets 1 :properties])
                        ideas-title (or (:title ideas-props) default-ideas-sheet-title)
-                       ideas-sheet-id (:sheetId ideas-props)]
+                       ideas-sheet-id (:sheetId ideas-props)
+                       settings-props (get-in sheet [:sheets 2 :properties])
+                       settings-title (or (:title settings-props) default-settings-sheet-title)
+                       settings-sheet-id (:sheetId settings-props)]
                    (-> (js/Promise.all
                         #js [(-> (write-header-row access-token sid title)
                                  (.then (fn [_] (apply-sheet-styling! access-token sid sheet-id))))
                              (-> (write-ideas-header-row access-token sid ideas-title)
-                                 (.then (fn [_] (apply-ideas-styling! access-token sid ideas-sheet-id))))])
+                                 (.then (fn [_] (apply-ideas-styling! access-token sid ideas-sheet-id))))
+                             (-> (write-settings-header-row access-token sid settings-title)
+                                 (.then (fn [_] (apply-settings-styling! access-token sid settings-sheet-id))))])
                        (.then (fn [_]
                                 {:spreadsheet-id sid
                                  :sheet-title title
@@ -527,6 +640,9 @@
                                  :ideas-sheet-title ideas-title
                                  :ideas []
                                  :ideas-row-count 1
+                                 :settings-sheet-title settings-title
+                                 :settings {}
+                                 :settings-row-count 1
                                  :created? true})))))))))
 
 (declare save-entries!)
@@ -583,10 +699,15 @@
                                    (.catch (fn [_]
                                              {:ideas-sheet-title default-ideas-sheet-title
                                               :ideas []
-                                              :ideas-row-count 1})))]
-                   (-> (js/Promise.all #js [entries-p ideas-p])
-                       (.then (fn [pair]
-                                (merge (aget pair 0) (aget pair 1)))))))))))
+                                              :ideas-row-count 1})))
+                       settings-p (-> (load-settings-tab access-token spreadsheet-id sheets)
+                                      (.catch (fn [_]
+                                                {:settings-sheet-title default-settings-sheet-title
+                                                 :settings {}
+                                                 :settings-row-count 1})))]
+                   (-> (js/Promise.all #js [entries-p ideas-p settings-p])
+                       (.then (fn [triple]
+                                (merge (aget triple 0) (aget triple 1) (aget triple 2)))))))))))
 
 (defn load-or-create-lifestream!
   "Finds the user's 'Lifestream' Google Sheet and loads it, or creates one if it doesn't exist.
@@ -642,6 +763,60 @@
                  (let [rows (or (:values val-res) [])]
                    {:ideas (model/rows->ideas rows)
                     :row-count (max 1 (count rows))}))))))
+
+(defn fetch-settings!
+  "Fetches the latest rows from the Settings tab."
+  [access-token spreadsheet-id settings-sheet-title]
+  (let [title (or settings-sheet-title default-settings-sheet-title)
+        rng (a1-range title (str "A1:" settings-last-col))
+        vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                      (js/encodeURIComponent spreadsheet-id)
+                      "/values/"
+                      (js/encodeURIComponent rng))]
+    (-> (api-fetch access-token vals-url {})
+        (.then (fn [val-res]
+                 (let [rows (or (:values val-res) [])]
+                   {:settings (model/rows->settings rows)
+                    :row-count (max 1 (count rows))}))))))
+
+(defn save-settings!
+  "Writes all synced settings to the Settings tab (creating it first if missing)
+   using RAW formatting so key/value strings are stored verbatim."
+  [access-token spreadsheet-id settings-sheet-title settings-map prev-row-count]
+  (let [title (or settings-sheet-title default-settings-sheet-title)
+        rows (model/settings->rows settings-map)
+        new-count (count rows)
+        write-rng (a1-range title (str "A1:" settings-last-col new-count))
+        write-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                       (js/encodeURIComponent spreadsheet-id)
+                       "/values/"
+                       (js/encodeURIComponent write-rng)
+                       "?valueInputOption=RAW")
+        do-write
+        (fn []
+          (-> (api-fetch access-token write-url
+                         {:method "PUT"
+                          :body {:range write-rng
+                                 :majorDimension "ROWS"
+                                 :values rows}})
+              (.then (fn [_]
+                       (if (> (or prev-row-count 0) new-count)
+                         (let [clear-rng (a1-range title (str "A" (inc new-count) ":" settings-last-col prev-row-count))
+                               clear-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                                              (js/encodeURIComponent spreadsheet-id)
+                                              "/values/"
+                                              (js/encodeURIComponent clear-rng)
+                                              ":clear")]
+                           (-> (api-fetch access-token clear-url {:method "POST" :body {}})
+                               (.then (fn [_] {:row-count new-count}))))
+                         {:row-count new-count})))))]
+    (-> (do-write)
+        (.catch (fn [err]
+                  ;; If the Settings tab didn't exist yet (HTTP 400), create it and retry once
+                  (if (= 400 (:status (ex-data err)))
+                    (-> (add-settings-sheet! access-token spreadsheet-id)
+                        (.then (fn [_] (do-write))))
+                    (js/Promise.reject err)))))))
 
 (defn save-entries!
   "Writes all entries cleanly to the Lifestream Google Sheet with USER_ENTERED formatting

@@ -69,8 +69,8 @@
     (is (= 1 (count textareas)))
     (is (= [[:dom/focus-end :dom/node]]
            (:replicant/on-mount (node-attrs (first textareas)))))
-    (is (some #(= [:dom/auto-resize :dom/node] %)
-              (get-in (node-attrs (first textareas)) [:on :input])))
+    (is (= 1 (count (find-nodes tree #(= :div.entry-text.is-sizer (first %))))))
+    (is (= "Hello" (last (first (find-nodes tree #(= :div.entry-text.is-sizer (first %)))))))
     (is (= 1 (count side-panels)))
     (is (= 1 (count delete-btns)))
     (is (= 0 (count (find-nodes dragging-tree #(= :div.entry-side-panel (first %))))))))
@@ -296,3 +296,49 @@
     ;; Recurring task shows "Complete & stop future" button; recurring event does not
     (is (= 1 (count (find-nodes rec-tree #(= :button.btn.btn-secondary.btn-sm.btn-end-series (first %))))))
     (is (= 0 (count (find-nodes ev-tree #(= :button.btn.btn-secondary.btn-sm.btn-end-series (first %))))))))
+
+(deftest aspirational-panel-collapsible-and-left-position-ui-test
+  (let [base (assoc (actions/initial-state {:today "2026-12-15"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0
+                    :ideas [(model/make-idea {:id "i1" :text "Kayak" :size :xl :order 0})])
+        expanded-left (assoc base :ideas-panel-position :left :ideas-panel-collapsed? false)
+        collapsed-left (assoc base :ideas-panel-position :left :ideas-panel-collapsed? true)
+        exp-tree (ui/root-view expanded-left)
+        col-tree (ui/root-view collapsed-left)
+        exp-track (first (find-nodes exp-tree #(= :div.workspace-track (first %))))
+        col-track (first (find-nodes col-tree #(= :div.workspace-track (first %))))]
+    (is (some #(= "is-ideas-left" %) (:class (node-attrs exp-track))))
+    (is (= 1 (count (find-nodes exp-tree #(= :button.icon-btn.ideas-pos-btn (first %))))))
+    (is (= 1 (count (find-nodes exp-tree #(= :button.icon-btn.ideas-collapse-btn (first %))))))
+    (is (= 0 (count (find-nodes exp-tree #(= :div.ideas-collapsed-rail (first %))))))
+    (is (some #(= "is-ideas-left" %) (:class (node-attrs col-track))))
+    (is (some #(= "is-ideas-collapsed" %) (:class (node-attrs col-track))))
+    (is (= 1 (count (find-nodes col-tree #(= :div.ideas-collapsed-rail (first %))))))
+    (is (= 0 (count (find-nodes col-tree #(= :div.idea-card (first %))))))))
+
+(deftest entry-side-panel-avoids-aspirational-and-preserves-layout-test
+  (let [obs1 (model/make-entry {:id "o1" :type :observation :date "2026-12-15" :order 0 :text "First note"})
+        obs2 (model/make-entry {:id "o2" :type :observation :date "2026-12-15" :order 1 :text "Second note"})
+        base (assoc (actions/initial-state {:today "2026-12-15"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0
+                    :editing-id "o1"
+                    :entries [obs1 obs2])
+        right-ideas-tree (ui/root-view (assoc base :ideas-panel-position :right))
+        left-ideas-tree (ui/root-view (assoc base :ideas-panel-position :left))
+        bridge-when-ideas-right (first (find-nodes right-ideas-tree #(= :div.entry-side-panel-bridge (first %))))
+        bridge-when-ideas-left (first (find-nodes left-ideas-tree #(= :div.entry-side-panel-bridge (first %))))
+        sizers (find-nodes right-ideas-tree #(= :div.entry-text-stack (first %)))
+        actions-nodes (find-nodes right-ideas-tree #(= :div.entry-actions (first %)))]
+    ;; Side panel opens on the opposite side of the Aspirational list
+    (is (= "is-side-left" (:class (node-attrs bridge-when-ideas-right))))
+    (is (= "is-side-right" (:class (node-attrs bridge-when-ideas-left))))
+    ;; Inline edit uses CSS Grid sizer and keeps multi-obs .entry-actions mounted (hidden) for 0px shift
+    (is (= 1 (count sizers)))
+    (is (= 2 (count actions-nodes)))
+    (is (= "is-hidden-while-editing" (:class (node-attrs (first actions-nodes)))))))

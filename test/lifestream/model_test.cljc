@@ -503,3 +503,49 @@
           by-id (into {} (map (juxt :id identity)) merged)]
       (is (= :xl (:size (get by-id "i1"))))
       (is (= "Roast espresso" (:text (get by-id "i2")))))))
+
+(deftest settings-sheet-roundtrip-and-merge-test
+  (testing "settings rows serialize, parse, extract typed UI prefs, and merge by updated-at"
+    (let [settings {"ideas_panel_position" {:value "left" :updated-at "2026-12-15T10:00:00Z"}
+                    "ideas_panel_collapsed" {:value "true" :updated-at "2026-12-15T10:05:00Z"}
+                    "custom_flag" {:value "42" :updated-at "2026-12-15T09:00:00Z"}}
+          rows (model/settings->rows settings)
+          parsed (model/rows->settings rows)
+          prefs (model/settings-map->ui-prefs parsed)
+          merged (model/merge-settings
+                  {"ideas_panel_position" {:value "left" :updated-at "2026-12-15T12:00:00Z"}}
+                  {"ideas_panel_position" {:value "right" :updated-at "2026-12-15T10:00:00Z"}
+                   "ideas_panel_collapsed" {:value "true" :updated-at "2026-12-15T11:00:00Z"}})]
+      (is (= model/settings-sheet-headers (first rows)))
+      (is (= settings parsed))
+      (is (= {:ideas-panel-position :left :ideas-panel-collapsed? true} prefs))
+      (is (= "left" (get-in merged ["ideas_panel_position" :value])))
+      (is (= "true" (get-in merged ["ideas_panel_collapsed" :value]))))))
+
+(deftest hovering-recurring-task-with-hide-completed-does-not-reveal-past-completed-occurrences-test
+  (testing "hovering today's occurrence of a recurring task does not unhide completed past occurrences"
+    (let [rec (model/make-entry {:id "rec-daily"
+                                 :type :task
+                                 :date "2026-12-01"
+                                 :recurrence "daily"
+                                 :completed-dates #{"2026-12-12" "2026-12-13" "2026-12-14"}
+                                 :text "Stretch"})
+          base-opts {:today "2026-12-15"
+                     :window-before 3
+                     :window-after 1
+                     :hide-completed? true}
+          days-before (model/build-feed-days [rec] base-opts)
+          days-hovered (model/build-feed-days [rec] (assoc base-opts
+                                                           :editing-id "rec-daily"
+                                                           :editing-occ-key "rec-daily@2026-12-15"))
+          days-overdue-hovered (model/build-feed-days [rec] (assoc base-opts
+                                                                   :editing-id "rec-daily"
+                                                                   :editing-occ-key "overdue::rec-daily@2026-12-11"))
+          counts-by-date (fn [ds] (into {} (map (juxt :date #(count (:tasks %)))) ds))]
+      ;; Before hover: past completed days (12, 13, 14) are hidden; today (15) and tomorrow (16) are shown
+      (is (= {"2026-12-12" 0 "2026-12-13" 0 "2026-12-14" 0 "2026-12-15" 1 "2026-12-16" 1}
+             (counts-by-date days-before)))
+      ;; Hovering today's occurrence MUST keep the exact same visible task count per day (0 height change!)
+      (is (= (counts-by-date days-before) (counts-by-date days-hovered)))
+      ;; Hovering an overdue occurrence also must NOT reveal completed past occurrences
+      (is (= (counts-by-date days-before) (counts-by-date days-overdue-hovered))))))

@@ -14,6 +14,8 @@
          :sync-pending? false
          :ideas-sync-in-flight? false
          :ideas-sync-pending? false
+         :settings-sync-in-flight? false
+         :settings-sync-pending? false
          :silent-refresh-in-flight? false
          :last-silent-fail-at 0
          :needs-gesture-refresh? false
@@ -125,13 +127,19 @@
                :needs-gesture-refresh? false)
         (attempt-silent-refresh! state-atom dispatch! {:force? true})))))
 
+(defn- inline-entry-textarea? [node]
+  (boolean (and node (.-classList node) (.contains (.-classList node) "inline-entry-textarea"))))
+
 (defn- auto-resize-node! [node]
-  (when node
-    (set! (.. node -style -height) "auto")
-    (let [min-h (if (and (.-classList node) (.contains (.-classList node) "inline-entry-textarea"))
-                  21
-                  40)]
-      (set! (.. node -style -height) (str (max min-h (.-scrollHeight node)) "px")))))
+  (when (and node (not (inline-entry-textarea? node)))
+    (let [sx (.-scrollX js/window)
+          sy (.-scrollY js/window)]
+      (set! (.. node -style -height) "auto")
+      (set! (.. node -style -height) (str (max 40 (.-scrollHeight node)) "px"))
+      (when (and (not (android/android-mode?))
+                 (or (not= sx (.-scrollX js/window))
+                     (not= sy (.-scrollY js/window))))
+        (.scrollTo js/window sx sy)))))
 
 (defn scroll-focused-into-view!
   "Scrolls the currently focused input/textarea (or its enclosing editor card) into the
@@ -147,22 +155,31 @@
 
 (defn- focus-end-node! [node]
   (when node
-    ;; Resize synchronously before first paint so multi-line entries never flicker at 1 row
-    (auto-resize-node! node)
+    (when-not (inline-entry-textarea? node)
+      (auto-resize-node! node))
     (js/requestAnimationFrame
      (fn []
        (when (.-isConnected node)
-         (.focus node (clj->js {"preventScroll" (not (android/android-mode?))}))
-         (let [len (if (string? (.-value node)) (.-length (.-value node)) 0)]
-           (when (fn? (.-setSelectionRange node))
-             (try
-               (.setSelectionRange node len len)
-               (catch :default _ nil))))
-         (auto-resize-node! node)
-         (when (android/android-mode?)
-           (scroll-focused-into-view! node)
-           ;; Re-center once the Android soft keyboard finishes animating open
-           (js/setTimeout #(scroll-focused-into-view! node) 320)))))))
+         (let [android? (android/android-mode?)
+               sx (.-scrollX js/window)
+               sy (.-scrollY js/window)]
+           (.focus node (clj->js {"preventScroll" (not android?)}))
+           (let [len (if (string? (.-value node)) (.-length (.-value node)) 0)]
+             (when (fn? (.-setSelectionRange node))
+               (try
+                 (.setSelectionRange node len len)
+                 (catch :default _ nil))))
+           (when-not (inline-entry-textarea? node)
+             (auto-resize-node! node))
+           ;; Guard against Chrome/Blink scrolling the page when setSelectionRange runs on hover
+           (when (and (not android?)
+                      (or (not= sx (.-scrollX js/window))
+                          (not= sy (.-scrollY js/window))))
+             (.scrollTo js/window sx sy))
+           (when android?
+             (scroll-focused-into-view! node)
+             ;; Re-center once the Android soft keyboard finishes animating open
+             (js/setTimeout #(scroll-focused-into-view! node) 320))))))))
 
 (defn- scroll-today-into-center! [behavior]
   (js/requestAnimationFrame
@@ -354,6 +371,45 @@
                  600)]
       (swap! runtime assoc :ideas-debounce-timer timer))
     (run-ideas-sync! state-atom dispatch!)))
+
+(defn- run-settings-sync! [state-atom dispatch!]
+  (let [{:keys [android-mode? storage-mode access-token token-expires-at
+                spreadsheet-id settings-sheet-title sheet-settings settings-row-count
+                ideas-panel-position ideas-panel-collapsed?]} @state-atom]
+    (cond
+      (and android-mode? (android/available?))
+      (android/save-settings! {:ideas-panel-position ideas-panel-position
+                               :ideas-panel-collapsed? ideas-panel-collapsed?})
+
+      (and (= storage-mode :google) spreadsheet-id)
+      (if (:settings-sync-in-flight? @runtime)
+        (swap! runtime assoc :settings-sync-pending? true)
+        (if (token-expired-or-soon? access-token token-expires-at 30000)
+          (attempt-silent-refresh!
+           state-atom dispatch!
+           {:on-refreshed (fn [_] (run-settings-sync! state-atom dispatch!))})
+          (let [local-settings (or sheet-settings {})]
+            (swap! runtime assoc :settings-sync-in-flight? true :settings-sync-pending? false)
+            (-> (google/fetch-settings! access-token spreadsheet-id settings-sheet-title)
+                (.catch (fn [_] {:settings {} :row-count 1}))
+                (.then (fn [{remote-settings :settings remote-rc :row-count}]
+                         (let [merged (model/merge-settings local-settings remote-settings)
+                               clear-from (max (or settings-row-count 0) (or remote-rc 0))]
+                           (-> (google/save-settings! access-token spreadsheet-id settings-sheet-title merged clear-from)
+                               (.then (fn [res] (assoc res :settings merged)))))))
+                (.then (fn [{:keys [row-count settings]}]
+                         (let [pending? (:settings-sync-pending? @runtime)]
+                           (swap! runtime assoc :settings-sync-in-flight? false :settings-sync-pending? false)
+                           (dispatch! [[:sheet/settings-sync-succeeded
+                                        {:row-count row-count :settings settings}]])
+                           (when pending?
+                             (run-settings-sync! state-atom dispatch!)))))
+                (.catch (fn [err]
+                          (swap! runtime assoc :settings-sync-in-flight? false :settings-sync-pending? false)
+                          (when (:unauthorized? (ex-data err))
+                            (attempt-silent-refresh!
+                             state-atom dispatch!
+                             {:on-refreshed (fn [_] (run-settings-sync! state-atom dispatch!))})))))))))))
 
 (defn execute-effect!
   [state-atom dispatch! [effect-type & args]]
@@ -576,6 +632,9 @@
     :effect/sync-ideas
     (let [[opts] args]
       (schedule-ideas-sync! state-atom dispatch! opts))
+
+    :effect/sync-settings
+    (run-settings-sync! state-atom dispatch!)
 
     :effect/focus-end
     (let [[node] args]

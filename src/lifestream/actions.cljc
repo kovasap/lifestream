@@ -5,7 +5,8 @@
 
 (defn initial-state
   ([] (initial-state {}))
-  ([{:keys [today client-id hide-completed? android-mode? offline? tag-mru tag-colors]}]
+  ([{:keys [today client-id hide-completed? ideas-panel-position ideas-panel-collapsed?
+            android-mode? offline? tag-mru tag-colors]}]
    {:today (or today (dates/today-iso))
     :android-mode? (boolean android-mode?)
     :offline? (boolean offline?)
@@ -24,6 +25,9 @@
     :sheet-row-count 1
     :ideas-sheet-title "Aspirational"
     :ideas-row-count 1
+    :settings-sheet-title "Settings"
+    :settings-row-count 1
+    :sheet-settings {}
     :sync-status :idle          ;; :idle | :saving | :synced | :error
     :sync-error nil
     :dirty? false
@@ -37,6 +41,8 @@
     :window-before 14
     :window-after 14
     :hide-completed? (boolean hide-completed?)
+    :ideas-panel-position (model/normalize-ideas-panel-position ideas-panel-position)
+    :ideas-panel-collapsed? (boolean ideas-panel-collapsed?)
     :active-tags #{}
     :tag-filter-open? false
     :tag-mru (or tag-mru {})
@@ -174,6 +180,28 @@
   (cond-> []
     (:dirty? state) (conj [:effect/sync-entries {:immediate? true}])
     (:ideas-dirty? state) (conj [:effect/sync-ideas {:immediate? true}])))
+
+(defn- apply-ideas-panel-pref [state {:keys [position collapsed?]} now]
+  (let [next-pos (if (some? position)
+                   (model/normalize-ideas-panel-position position)
+                   (:ideas-panel-position state))
+        next-col (if (some? collapsed?)
+                   (boolean collapsed?)
+                   (boolean (:ideas-panel-collapsed? state)))
+        next-settings (cond-> (or (:sheet-settings state) {})
+                        (some? position)
+                        (assoc "ideas_panel_position" {:value (name next-pos) :updated-at now})
+                        (some? collapsed?)
+                        (assoc "ideas_panel_collapsed" {:value (if next-col "true" "false") :updated-at now}))
+        can-sync-sheet? (and (= (:storage-mode state) :google)
+                             (not (model/read-only? state)))]
+    {:state (assoc state
+                   :ideas-panel-position next-pos
+                   :ideas-panel-collapsed? next-col
+                   :sheet-settings next-settings)
+     :effects (cond-> [[:effect/save-prefs {:ideas-panel-position next-pos
+                                            :ideas-panel-collapsed? next-col}]]
+                can-sync-sheet? (conj [:effect/sync-settings]))}))
 
 (defn- bump-tag-mru [state tag now]
   (let [next-mru (assoc (or (:tag-mru state) {}) tag now)]
@@ -917,6 +945,8 @@
       {:state (assoc (initial-state {:today (:today state)
                                      :client-id (:google-client-id state)
                                      :hide-completed? (:hide-completed? state)
+                                     :ideas-panel-position (:ideas-panel-position state)
+                                     :ideas-panel-collapsed? (:ideas-panel-collapsed? state)
                                      :android-mode? (:android-mode? state)
                                      :tag-mru (:tag-mru state)
                                      :tag-colors (:tag-colors state)})
@@ -937,7 +967,8 @@
 
       :android/state-pushed
       (let [[{:keys [storage-mode auth-status entries ideas spreadsheet-id sheet-title
-                     ideas-sheet-title sync-status sync-error auth-error scroll-to-today?]}] args
+                     ideas-sheet-title settings-sheet-title ideas-panel-position
+                     ideas-panel-collapsed? sync-status sync-error auth-error scroll-to-today?]}] args
             next-status (or auth-status (:auth-status state))
             becoming-ready? (and (not= (:auth-status state) :ready)
                                  (= next-status :ready))
@@ -957,6 +988,9 @@
                   (some? spreadsheet-id) (assoc :spreadsheet-id spreadsheet-id)
                   (some? sheet-title) (assoc :sheet-title sheet-title)
                   (some? ideas-sheet-title) (assoc :ideas-sheet-title ideas-sheet-title)
+                  (some? settings-sheet-title) (assoc :settings-sheet-title settings-sheet-title)
+                  (some? ideas-panel-position) (assoc :ideas-panel-position (model/normalize-ideas-panel-position ideas-panel-position))
+                  (some? ideas-panel-collapsed?) (assoc :ideas-panel-collapsed? (boolean ideas-panel-collapsed?))
                   (some? sync-status) (assoc :sync-status sync-status)
                   (contains? (first args) :sync-error) (assoc :sync-error sync-error)
                   (contains? (first args) :auth-error) (assoc :auth-error auth-error)
@@ -969,6 +1003,7 @@
       :sheet/loaded
       (let [[{:keys [spreadsheet-id sheet-title entries row-count
                      ideas-sheet-title ideas ideas-row-count
+                     settings-sheet-title settings settings-row-count
                      created? silent? user-email]}] args
             sorted (model/sort-entries entries)
             sorted-ideas (if (some? ideas) (model/sort-ideas ideas) (:ideas state))
@@ -983,6 +1018,18 @@
             eff-email (or user-email (:user-email state))
             eff-ideas-title (or ideas-sheet-title (:ideas-sheet-title state) "Aspirational")
             eff-ideas-rc (or ideas-row-count (inc (count sorted-ideas)))
+            eff-settings-title (or settings-sheet-title (:settings-sheet-title state) "Settings")
+            eff-settings (if (map? settings)
+                           (model/merge-settings (:sheet-settings state) settings)
+                           (or (:sheet-settings state) {}))
+            eff-settings-rc (or settings-row-count (inc (count eff-settings)))
+            ui-prefs (model/settings-map->ui-prefs eff-settings)
+            next-pos (or (:ideas-panel-position ui-prefs) (:ideas-panel-position state))
+            next-col (if (contains? ui-prefs :ideas-panel-collapsed?)
+                       (:ideas-panel-collapsed? ui-prefs)
+                       (:ideas-panel-collapsed? state))
+            prefs-changed? (or (not= next-pos (:ideas-panel-position state))
+                               (not= next-col (:ideas-panel-collapsed? state)))
             next-colors (model/ensure-tag-colors (concat eff-entries eff-ideas) (:tag-colors state))]
         {:state (cond-> (assoc state
                                :auth-status :ready
@@ -990,6 +1037,11 @@
                                :spreadsheet-id spreadsheet-id
                                :sheet-title (or sheet-title "Entries")
                                :ideas-sheet-title eff-ideas-title
+                               :settings-sheet-title eff-settings-title
+                               :settings-row-count eff-settings-rc
+                               :sheet-settings eff-settings
+                               :ideas-panel-position next-pos
+                               :ideas-panel-collapsed? next-col
                                :user-email eff-email
                                :entries eff-entries
                                :synced-entries sorted
@@ -1017,6 +1069,8 @@
                                      :cached-ideas eff-ideas
                                      :synced-ideas sorted-ideas}
                               eff-email (assoc :user-email eff-email))]]
+                    prefs-changed? (conj [:effect/save-prefs {:ideas-panel-position next-pos
+                                                              :ideas-panel-collapsed? next-col}])
                     (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors])
                     (not silent?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
 
@@ -1141,7 +1195,32 @@
                   (and unauthorized? (= target :ideas)) (assoc :ideas-dirty? true))
          :effects []})
 
+      :sheet/settings-sync-succeeded
+      (let [[{:keys [row-count settings]}] args
+            eff-settings (or settings (:sheet-settings state) {})
+            ui-prefs (model/settings-map->ui-prefs eff-settings)]
+        {:state (cond-> (assoc state
+                               :sheet-settings eff-settings
+                               :settings-row-count (or row-count (:settings-row-count state)))
+                  (:ideas-panel-position ui-prefs)
+                  (assoc :ideas-panel-position (:ideas-panel-position ui-prefs))
+                  (contains? ui-prefs :ideas-panel-collapsed?)
+                  (assoc :ideas-panel-collapsed? (:ideas-panel-collapsed? ui-prefs)))
+         :effects []})
+
       ;; --- Feed View Controls & Tag Filter ---
+      :ui/toggle-ideas-panel-collapsed
+      (apply-ideas-panel-pref state {:collapsed? (not (:ideas-panel-collapsed? state))} now)
+
+      :ui/toggle-ideas-panel-position
+      (apply-ideas-panel-pref state
+                              {:position (if (= (:ideas-panel-position state) :left) :right :left)}
+                              now)
+
+      :ui/set-ideas-panel-position
+      (let [[pos] args]
+        (apply-ideas-panel-pref state {:position pos} now))
+
       :ui/toggle-hide-completed
       (let [next-val (not (:hide-completed? state))]
         {:state (assoc state :hide-completed? next-val)

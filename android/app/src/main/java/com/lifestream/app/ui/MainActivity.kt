@@ -585,6 +585,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun saveSettings(settingsJson: String) {
+            val obj = try {
+                JSONObject(settingsJson)
+            } catch (_: Exception) {
+                return
+            }
+            val pos = if (obj.optString("ideasPanelPosition", "right") == "left") "left" else "right"
+            val collapsed = obj.optBoolean("ideasPanelCollapsed", false)
+            repo.ideasPanelPosition = pos
+            repo.ideasPanelCollapsed = collapsed
+            if (repo.storageMode == "google") {
+                scope.launch {
+                    val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity) ?: return@launch
+                    try {
+                        withContext(Dispatchers.IO) {
+                            repo.syncSettingsToGoogle(token, pos, collapsed)
+                        }
+                    } catch (_: Exception) {
+                        // Best-effort settings sync
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun refreshFromSheets() {
             runOnUiThread { triggerManualRefresh() }
         }

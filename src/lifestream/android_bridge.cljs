@@ -73,6 +73,12 @@
 (defn save-ideas! [ideas]
   (call-native! "saveIdeas" (ideas->json ideas)))
 
+(defn save-settings! [{:keys [ideas-panel-position ideas-panel-collapsed?]}]
+  (call-native! "saveSettings"
+                (.stringify js/JSON
+                            (clj->js {"ideasPanelPosition" (name (model/normalize-ideas-panel-position ideas-panel-position))
+                                      "ideasPanelCollapsed" (boolean ideas-panel-collapsed?)}))))
+
 (defn- json-idea->idea [m]
   (model/make-idea
    {:id (get m "id")
@@ -129,6 +135,12 @@
                                   (assoc :sheet-title (get raw "sheetTitle"))
                                   (contains? raw "ideasSheetTitle")
                                   (assoc :ideas-sheet-title (get raw "ideasSheetTitle"))
+                                  (contains? raw "settingsSheetTitle")
+                                  (assoc :settings-sheet-title (get raw "settingsSheetTitle"))
+                                  (contains? raw "ideasPanelPosition")
+                                  (assoc :ideas-panel-position (model/normalize-ideas-panel-position (get raw "ideasPanelPosition")))
+                                  (contains? raw "ideasPanelCollapsed")
+                                  (assoc :ideas-panel-collapsed? (boolean (get raw "ideasPanelCollapsed")))
                                   (contains? raw "syncStatus")
                                   (assoc :sync-status (parse-kw (get raw "syncStatus")))
                                   (contains? raw "syncError")

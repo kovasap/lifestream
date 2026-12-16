@@ -53,6 +53,22 @@ class LifestreamRepository(private val appContext: Context) {
         get() = prefs.getInt(KEY_IDEAS_ROW_COUNT, 1)
         set(value) = prefs.edit().putInt(KEY_IDEAS_ROW_COUNT, value).apply()
 
+    var settingsSheetTitle: String
+        get() = prefs.getString(KEY_SETTINGS_SHEET_TITLE, "Settings") ?: "Settings"
+        set(value) = prefs.edit().putString(KEY_SETTINGS_SHEET_TITLE, value).apply()
+
+    var settingsRowCount: Int
+        get() = prefs.getInt(KEY_SETTINGS_ROW_COUNT, 1)
+        set(value) = prefs.edit().putInt(KEY_SETTINGS_ROW_COUNT, value).apply()
+
+    var ideasPanelPosition: String
+        get() = if (prefs.getString(KEY_IDEAS_PANEL_POSITION, "right") == "left") "left" else "right"
+        set(value) = prefs.edit().putString(KEY_IDEAS_PANEL_POSITION, if (value == "left") "left" else "right").apply()
+
+    var ideasPanelCollapsed: Boolean
+        get() = prefs.getBoolean(KEY_IDEAS_PANEL_COLLAPSED, false)
+        set(value) = prefs.edit().putBoolean(KEY_IDEAS_PANEL_COLLAPSED, value).apply()
+
     var lastSyncMillis: Long
         get() = prefs.getLong(KEY_LAST_SYNC_MILLIS, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SYNC_MILLIS, value).apply()
@@ -279,6 +295,12 @@ class LifestreamRepository(private val appContext: Context) {
         sheetRowCount = loaded.rowCount
         ideasSheetTitle = loaded.ideasSheetTitle
         ideasRowCount = loaded.ideasRowCount
+        settingsSheetTitle = loaded.settingsSheetTitle
+        settingsRowCount = loaded.settingsRowCount
+        loaded.settings["ideas_panel_position"]?.first?.let { ideasPanelPosition = it }
+        loaded.settings["ideas_panel_collapsed"]?.first?.let {
+            ideasPanelCollapsed = it.lowercase() in setOf("true", "1", "yes")
+        }
         lastSyncMillis = System.currentTimeMillis()
         saveSyncedEntries(loaded.entries)
         saveSyncedIdeas(loaded.ideas)
@@ -447,6 +469,31 @@ class LifestreamRepository(private val appContext: Context) {
             }
         }
 
+    suspend fun syncSettingsToGoogle(
+        accessToken: String,
+        position: String,
+        collapsed: Boolean
+    ) = syncMutex.withLock {
+        val sid = ensureSpreadsheetMetadata(accessToken)
+        val now = Instant.now().toString()
+        val (remoteSettings, remoteRc) = try {
+            GoogleSheetsClient.fetchSettings(accessToken, sid, settingsSheetTitle)
+        } catch (_: Exception) {
+            emptyMap<String, Pair<String, String>>() to 1
+        }
+        val merged = LinkedHashMap(remoteSettings)
+        merged["ideas_panel_position"] = (if (position == "left") "left" else "right") to now
+        merged["ideas_panel_collapsed"] = (if (collapsed) "true" else "false") to now
+        val newRc = GoogleSheetsClient.saveSettings(
+            accessToken = accessToken,
+            spreadsheetId = sid,
+            settingsSheetTitle = settingsSheetTitle,
+            settings = merged,
+            prevRowCount = maxOf(settingsRowCount, remoteRc)
+        )
+        settingsRowCount = newRc
+    }
+
     fun buildBridgeStatusJson(
         syncStatus: String = "synced",
         syncError: String? = null,
@@ -478,6 +525,9 @@ class LifestreamRepository(private val appContext: Context) {
             if (spreadsheetId != null) put("spreadsheetId", spreadsheetId)
             put("sheetTitle", sheetTitle)
             put("ideasSheetTitle", ideasSheetTitle)
+            put("settingsSheetTitle", settingsSheetTitle)
+            put("ideasPanelPosition", ideasPanelPosition)
+            put("ideasPanelCollapsed", ideasPanelCollapsed)
             put("syncStatus", syncStatus)
             put("syncError", syncError ?: JSONObject.NULL)
             put("authError", authError ?: JSONObject.NULL)
@@ -499,6 +549,10 @@ class LifestreamRepository(private val appContext: Context) {
         private const val KEY_SHEET_ROW_COUNT = "sheet_row_count"
         private const val KEY_IDEAS_SHEET_TITLE = "ideas_sheet_title"
         private const val KEY_IDEAS_ROW_COUNT = "ideas_row_count"
+        private const val KEY_SETTINGS_SHEET_TITLE = "settings_sheet_title"
+        private const val KEY_SETTINGS_ROW_COUNT = "settings_row_count"
+        private const val KEY_IDEAS_PANEL_POSITION = "ideas_panel_position"
+        private const val KEY_IDEAS_PANEL_COLLAPSED = "ideas_panel_collapsed"
         private const val KEY_LAST_SYNC_MILLIS = "last_sync_millis"
         private const val KEY_ENTRIES_JSON = "entries_json"
         private const val KEY_SYNCED_ENTRIES_JSON = "synced_entries_json"
