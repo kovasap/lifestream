@@ -8,6 +8,7 @@
 (def ^:private prefs-key "lifestream.prefs")
 (def ^:private demo-entries-key "lifestream.demoEntries")
 (def ^:private demo-ideas-key "lifestream.demoIdeas")
+(def ^:private demo-habits-key "lifestream.demoHabits")
 (def ^:private session-key "lifestream.session")
 (def ^:private tag-mru-key "lifestream.tagMru")
 (def ^:private tag-colors-key "lifestream.tagColors")
@@ -98,13 +99,19 @@
                 ideas (when (sequential? (:cached-ideas parsed))
                         (mapv model/make-idea (:cached-ideas parsed)))
                 synced-ideas (when (sequential? (:synced-ideas parsed))
-                               (mapv model/make-idea (:synced-ideas parsed)))]
+                               (mapv model/make-idea (:synced-ideas parsed)))
+                habits (when (sequential? (:cached-habits parsed))
+                         (mapv model/make-habit (:cached-habits parsed)))
+                synced-habits (when (sequential? (:synced-habits parsed))
+                                (mapv model/make-habit (:synced-habits parsed)))]
             (assoc parsed
                    :token-valid? token-valid?
                    :cached-entries entries
                    :synced-entries (or synced-entries entries)
                    :cached-ideas ideas
-                   :synced-ideas (or synced-ideas ideas)))))
+                   :synced-ideas (or synced-ideas ideas)
+                   :cached-habits habits
+                   :synced-habits (or synced-habits habits)))))
       (catch :default _ nil))))
 
 (defn save-session! [session-update]
@@ -146,3 +153,19 @@
 
 (defn save-demo-ideas! [ideas]
   (ls-set! demo-ideas-key (pr-str (vec ideas))))
+
+(defn load-demo-habits []
+  (if-let [raw (ls-get demo-habits-key)]
+    (try
+      (let [parsed (edn/read-string raw)]
+        (if (sequential? parsed)
+          (mapv model/make-habit parsed)
+          (model/sample-demo-habits)))
+      (catch :default _
+        (model/sample-demo-habits)))
+    (let [samples (model/sample-demo-habits)]
+      (ls-set! demo-habits-key (pr-str samples))
+      samples)))
+
+(defn save-demo-habits! [habits]
+  (ls-set! demo-habits-key (pr-str (vec habits))))

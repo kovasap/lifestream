@@ -93,4 +93,22 @@ class SyncMergerTest {
         assertEquals("Roast espresso", merged["i2"]!!.text)
         assertFalse(SyncMerger.sameIdeaListContent(local, merged.values.toList()))
     }
+
+    @Test
+    fun roundTripsAndMergesHabitStacksAcrossDevices() {
+        val h1 = HabitStack(id = "h1", timing = "after", trigger = "pour coffee", actions = listOf("drink water", "stretch"), order = 0.0, updatedAt = "2026-12-18T08:00:00Z")
+        val h2 = HabitStack(id = "h2", timing = "before", trigger = "close laptop", actions = listOf("tidy desk"), order = 1.0, updatedAt = "2026-12-18T08:01:00Z")
+        val rows = HabitStack.habitsToRows(listOf(h1, h2))
+        val parsed = HabitStack.rowsToHabits(rows)
+        assertEquals(listOf("drink water", "stretch"), parsed[0].actions)
+        assertEquals("after", parsed[0].timing)
+        assertEquals("before", parsed[1].timing)
+
+        val remote = listOf(h1.copy(actions = listOf("drink water", "take vitamins", "stretch"), updatedAt = "2026-12-18T09:00:00Z"), h2)
+        val local = listOf(h1, h2.copy(timing = "after", trigger = "finish work", updatedAt = "2026-12-18T09:05:00Z"))
+        val merged = SyncMerger.mergeHabits(listOf(h1, h2), local, remote).associateBy { it.id }
+        assertEquals(listOf("drink water", "take vitamins", "stretch"), merged["h1"]!!.actions)
+        assertEquals("finish work", merged["h2"]!!.trigger)
+        assertEquals("after", merged["h2"]!!.timing)
+    }
 }

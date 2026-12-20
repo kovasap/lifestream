@@ -45,6 +45,23 @@
 (def ideas-sheet-headers
   ["text" "size" "tags" "order" "id" "created_at" "updated_at"])
 
+(def habits-sheet-headers
+  ["trigger" "actions" "order" "id" "created_at" "updated_at" "timing"])
+
+(def habit-timing-options
+  [{:value "after" :label "After"}
+   {:value "before" :label "Before"}])
+
+(defn normalize-habit-timing [v]
+  (let [s (cond
+            (keyword? v) (str/lower-case (name v))
+            (string? v) (str/lower-case (str/trim v))
+            :else "")]
+    (if (= s "before") "before" "after")))
+
+(defn habit-timing-label [timing]
+  (if (= (normalize-habit-timing timing) "before") "Before" "After"))
+
 (def settings-sheet-headers
   ["key" "value" "updated_at"])
 
@@ -559,10 +576,10 @@
                           (true? (:completed e)))))
                  entries)))
 
-(defn read-only?
-  "Returns true when in Google Sheet mode and not currently connected to the Google Sheet
-   (e.g. session expired, sync error, offline, or spreadsheet not yet loaded).
-   Demo mode remains locally editable."
+(defn disconnected?
+  "Returns true when in Google Sheet mode and not currently connected/synced to the Google Sheet
+   (e.g. offline, session expired, sync error, or missing web access token).
+   Editing remains allowed locally and will 3-way merge when reconnected."
   [state]
   (and (= (:storage-mode state) :google)
        (or (not= (:auth-status state) :ready)
@@ -572,6 +589,14 @@
            (true? (:offline? state))
            (and (not (:android-mode? state))
                 (str/blank? (or (:access-token state) ""))))))
+
+(defn read-only?
+  "Editing is allowed even when temporarily offline or disconnected from Google Sheets
+   (edits are saved locally and 3-way merged on reconnect). Only blocks mutations before
+   initial sign-in/load completes."
+  [state]
+  (and (= (:storage-mode state) :google)
+       (not= (:auth-status state) :ready)))
 
 (defn toggle-task-completion
   "Toggles completion on a task for `display-date` (per-occurrence for recurring tasks)."
@@ -2023,12 +2048,15 @@
   "Extracts typed UI preferences from a parsed Settings sheet map (only keys present in the sheet)."
   [settings-map]
   (let [pos-entry (get settings-map "ideas_panel_position")
-        col-entry (get settings-map "ideas_panel_collapsed")]
+        col-entry (get settings-map "ideas_panel_collapsed")
+        habits-col-entry (get settings-map "habits_panel_collapsed")]
     (cond-> {}
       pos-entry
       (assoc :ideas-panel-position (normalize-ideas-panel-position (:value pos-entry)))
       col-entry
-      (assoc :ideas-panel-collapsed? (parse-bool (:value col-entry))))))
+      (assoc :ideas-panel-collapsed? (parse-bool (:value col-entry)))
+      habits-col-entry
+      (assoc :habits-panel-collapsed? (parse-bool (:value habits-col-entry))))))
 
 (defn merge-settings
   "Per-key merge of Settings sheet maps {key {:value :updated-at}}."
@@ -2048,3 +2076,232 @@
                   :else r))))
      {}
      all-keys)))
+
+;; --- Habit Stack ("Habit Stacks" tab: trigger | actions | order | id | created_at | updated_at) ---
+
+(defn parse-habit-actions
+  "Parses habit stack steps from a vector/sequence or a spreadsheet cell string
+   (splitting on newlines, '→', or '->'). Drops blank entries unless `keep-blanks?` is true."
+  ([raw] (parse-habit-actions raw false))
+  ([raw keep-blanks?]
+   (let [parts (cond
+                 (string? raw) (str/split raw #"\r?\n|\s*→\s*|\s*->\s*")
+                 (sequential? raw) (map #(if (string? %) % (str (or % ""))) raw)
+                 :else [])]
+     (if keep-blanks?
+       (vec parts)
+       (->> parts
+            (map str/trim)
+            (remove str/blank?)
+            vec)))))
+
+(defn format-habit-actions [actions]
+  (str/join " → " (parse-habit-actions actions false)))
+
+(defn make-habit
+  [{:keys [id timing trigger actions order created-at updated-at]}]
+  (let [now (or created-at (dates/now-iso))
+        parsed-actions (parse-habit-actions actions true)
+        eff-actions (if (seq parsed-actions) parsed-actions [""])]
+    {:id (if (and (string? id) (not (str/blank? id))) id (new-id))
+     :timing (normalize-habit-timing timing)
+     :trigger (if (string? trigger) trigger "")
+     :actions eff-actions
+     :order (parse-order order)
+     :created-at now
+     :updated-at (or updated-at now)}))
+
+(defn habit-sort-key [h]
+  [(or (:order h) 0.0)
+   (or (:created-at h) "")
+   (or (:id h) "")])
+
+(defn sort-habits [habits]
+  (vec (sort-by habit-sort-key habits)))
+
+(defn find-habit [habits id]
+  (some #(when (= (:id %) id) %) habits))
+
+(defn next-habit-order [habits]
+  (if (empty? habits)
+    0.0
+    (inc (apply max (map #(or (:order %) 0.0) habits)))))
+
+(defn add-habit [habits habit-map]
+  (let [ord (if (some? (:order habit-map))
+              (parse-order (:order habit-map))
+              (next-habit-order habits))
+        item (make-habit (assoc habit-map :order ord))]
+    (sort-habits (conj (vec habits) item))))
+
+(defn update-habit-by-id [habits id f]
+  (sort-habits
+   (mapv (fn [h] (if (= (:id h) id) (f h) h)) habits)))
+
+(defn delete-habit-by-id [habits id]
+  (vec (remove #(= (:id %) id) habits)))
+
+(defn- reindex-habits [ordered-habits now]
+  (vec (map-indexed (fn [idx h]
+                      (let [new-ord (double idx)]
+                        (if (== new-ord (or (:order h) 0.0))
+                          h
+                          (assoc h :order new-ord :updated-at now))))
+                    ordered-habits)))
+
+(defn reorder-habit-direction [habits id direction now]
+  (let [ordered (sort-habits habits)
+        idx (first (keep-indexed (fn [i h] (when (= (:id h) id) i)) ordered))]
+    (if (nil? idx)
+      ordered
+      (let [target-idx (case direction :up (dec idx) :down (inc idx) idx)]
+        (if (or (< target-idx 0) (>= target-idx (count ordered)) (= target-idx idx))
+          ordered
+          (let [swapped (-> ordered
+                            (assoc idx (nth ordered target-idx))
+                            (assoc target-idx (nth ordered idx)))]
+            (reindex-habits swapped now)))))))
+
+(defn reorder-habit-to-target [habits dragged-id target-id now]
+  (if (or (nil? dragged-id) (nil? target-id) (= dragged-id target-id))
+    (sort-habits habits)
+    (let [ordered (sort-habits habits)
+          dragged (find-habit ordered dragged-id)
+          without (vec (remove #(= (:id %) dragged-id) ordered))
+          target-idx (first (keep-indexed (fn [i h] (when (= (:id h) target-id) i)) without))]
+      (if (or (nil? dragged) (nil? target-idx))
+        ordered
+        (let [reordered (into (conj (subvec without 0 target-idx) dragged)
+                              (subvec without target-idx))]
+          (reindex-habits reordered now))))))
+
+(defn habit->row [h]
+  [(or (:trigger h) "")
+   (format-habit-actions (:actions h))
+   (format-order-cell (:order h))
+   (str (:id h))
+   (or (:created-at h) "")
+   (or (:updated-at h) "")
+   (normalize-habit-timing (:timing h))])
+
+(defn habits->rows [habits]
+  (into [habits-sheet-headers]
+        (map habit->row (sort-habits habits))))
+
+(defn habits-header-row? [row]
+  (when (sequential? row)
+    (let [names (set (keep normalize-header-name row))]
+      (and (contains? names "trigger")
+           (contains? names "actions")))))
+
+(defn row->habit
+  ([row] (row->habit row 0 (build-header-index habits-sheet-headers)))
+  ([row row-idx] (row->habit row row-idx (build-header-index habits-sheet-headers)))
+  ([row row-idx header-idx]
+   (when (sequential? row)
+     (let [get-col (fn [col-name]
+                     (if-let [i (get header-idx col-name)]
+                       (if (< i (count row)) (str (or (nth row i) "")) "")
+                       ""))
+           id (str/trim (get-col "id"))
+           timing-str (str/trim (get-col "timing"))
+           trigger-str (get-col "trigger")
+           actions-str (get-col "actions")
+           order-str (str/trim (get-col "order"))
+           created-str (str/trim (get-col "created_at"))
+           updated-str (str/trim (get-col "updated_at"))]
+       (when (not (and (str/blank? id) (str/blank? trigger-str) (str/blank? actions-str)))
+         (let [now (dates/now-iso)
+               acts (parse-habit-actions actions-str false)]
+           {:id (if (str/blank? id) (str "habit-row-" row-idx "-" (new-id)) id)
+            :timing (normalize-habit-timing timing-str)
+            :trigger trigger-str
+            :actions (if (seq acts) acts [""])
+            :order (if (str/blank? order-str) (double row-idx) (parse-order order-str))
+            :created-at (if (str/blank? created-str) now created-str)
+            :updated-at (if (str/blank? updated-str) (if (str/blank? created-str) now created-str) updated-str)}))))))
+
+(defn rows->habits [rows]
+  (if (empty? rows)
+    []
+    (let [first-row (first rows)
+          has-header? (habits-header-row? first-row)
+          header-idx (if has-header?
+                       (build-header-index first-row)
+                       (build-header-index habits-sheet-headers))
+          data-rows (if has-header? (rest rows) rows)]
+      (->> data-rows
+           (map-indexed (fn [idx r] (row->habit r idx header-idx)))
+           (filter some?)
+           sort-habits))))
+
+(defn- habit-content-signature [h]
+  [(normalize-habit-timing (:timing h))
+   (or (:trigger h) "")
+   (parse-habit-actions (:actions h) false)
+   (double (or (:order h) 0.0))])
+
+(defn- habit-same-content? [a b]
+  (and (some? a)
+       (some? b)
+       (= (habit-content-signature a)
+          (habit-content-signature b))))
+
+(defn merge-habits
+  "3-way merges `local` and `remote` habit stack lists relative to last-synced `base`."
+  [base local remote]
+  (let [base-by-id (into {} (map (juxt :id identity)) (or base []))
+        local-by-id (into {} (map (juxt :id identity)) (or local []))
+        remote-by-id (into {} (map (juxt :id identity)) (or remote []))
+        all-ids (set/union (set (keys local-by-id)) (set (keys remote-by-id)))]
+    (sort-habits
+     (keep
+      (fn [id]
+        (let [b (get base-by-id id)
+              l (get local-by-id id)
+              r (get remote-by-id id)]
+          (cond
+            (and l r)
+            (cond
+              (habit-same-content? l r)
+              (if (newer-timestamp? (:updated-at l) (:updated-at r)) l r)
+
+              (and b (habit-same-content? l b))
+              r
+
+              (and b (habit-same-content? r b))
+              l
+
+              :else
+              (if (newer-timestamp? (:updated-at l) (:updated-at r)) l r))
+
+            (some? l)
+            (if (and b (habit-same-content? l b))
+              nil
+              l)
+
+            (some? r)
+            (if (and b (habit-same-content? r b))
+              nil
+              r)
+
+            :else nil)))
+      all-ids))))
+
+(defn sample-demo-habits
+  "Sample habit stacks demonstrating 'After/Before I <trigger>, I should <step>, <step>...'."
+  []
+  (let [now (dates/now-iso)]
+    (sort-habits
+     [(make-habit {:id "demo-habit-1"
+                   :timing "after"
+                   :trigger "pour my morning coffee"
+                   :actions ["drink a glass of water" "review today's tasks"]
+                   :order 0
+                   :created-at now})
+      (make-habit {:id "demo-habit-2"
+                   :timing "before"
+                   :trigger "close my laptop for the day"
+                   :actions ["tidy my desk" "lay out workout clothes" "write one observation"]
+                   :order 1
+                   :created-at now})])))

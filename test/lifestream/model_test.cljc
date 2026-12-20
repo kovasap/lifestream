@@ -549,3 +549,33 @@
       (is (= (counts-by-date days-before) (counts-by-date days-hovered)))
       ;; Hovering an overdue occurrence also must NOT reveal completed past occurrences
       (is (= (counts-by-date days-before) (counts-by-date days-overdue-hovered))))))
+
+(deftest habit-stack-sheet-roundtrip-and-3way-merge-test
+  (testing "habit stacks serialize to/from sheet rows (including After/Before timing) and 3-way merge across devices"
+    (let [h1 (model/make-habit {:id "h1" :timing "after" :trigger "pour my morning coffee"
+                                :actions ["drink a glass of water" "review today's tasks"]
+                                :order 0 :created-at "2026-12-18T08:00:00Z"})
+          h2 (model/make-habit {:id "h2" :timing "before" :trigger "finish dinner"
+                                :actions ["load dishwasher" "wipe counters" "floss"]
+                                :order 1 :created-at "2026-12-18T08:01:00Z"})
+          rows (model/habits->rows [h1 h2])
+          parsed (model/rows->habits rows)
+          legacy-rows [["trigger" "actions" "order" "id" "created_at" "updated_at"]
+                       ["wake up" "stretch" "0" "h-leg" "2026-12-18T08:00:00Z" "2026-12-18T08:00:00Z"]]
+          parsed-legacy (model/rows->habits legacy-rows)
+          reordered (model/reorder-habit-direction [h1 h2] "h2" :up "2026-12-18T09:00:00Z")
+          remote [(assoc h1 :actions ["drink water" "stretch" "review tasks"] :updated-at "2026-12-18T09:00:00Z") h2]
+          local [h1 (assoc h2 :timing "after" :trigger "finish evening meal" :updated-at "2026-12-18T09:05:00Z")]
+          merged (model/merge-habits [h1 h2] local remote)
+          by-id (into {} (map (juxt :id identity)) merged)]
+      (is (= model/habits-sheet-headers (first rows)))
+      (is (= "drink a glass of water → review today's tasks" (second (second rows))))
+      (is (= [h1 h2] parsed))
+      (is (= "after" (:timing (first parsed))))
+      (is (= "before" (:timing (second parsed))))
+      ;; Legacy 6-column sheets without timing column default to "after"
+      (is (= "after" (:timing (first parsed-legacy))))
+      (is (= ["h2" "h1"] (mapv :id reordered)))
+      (is (= ["drink water" "stretch" "review tasks"] (:actions (get by-id "h1"))))
+      (is (= "finish evening meal" (:trigger (get by-id "h2"))))
+      (is (= "after" (:timing (get by-id "h2")))))))

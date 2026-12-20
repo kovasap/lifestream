@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -31,14 +33,19 @@ import com.lifestream.app.data.Entry
 import com.lifestream.app.data.GoogleApiException
 import com.lifestream.app.data.GoogleAuthManager
 import com.lifestream.app.data.GoogleSheetsClient
+import com.lifestream.app.data.HabitStack
 import com.lifestream.app.data.Idea
 import com.lifestream.app.data.LifestreamRepository
 import com.lifestream.app.data.ResolutionOutcome
 import com.lifestream.app.notifications.NotificationReceiver
+import com.lifestream.app.notifications.SyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -51,10 +58,14 @@ class MainActivity : AppCompatActivity() {
 
     private var webReady = false
     private var lastResumeSyncAt = 0L
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var foregroundSyncJob: Job? = null
     private var entriesSyncInFlight = false
     private var entriesSyncPending = false
     private var ideasSyncInFlight = false
     private var ideasSyncPending = false
+    private var habitsSyncInFlight = false
+    private var habitsSyncPending = false
     private var pendingSelectEntryId: String? = null
     private var pendingOpenComposer = false
     private var pendingOpenIdeas = false
@@ -203,33 +214,144 @@ class MainActivity : AppCompatActivity() {
         if (webReady) {
             pushStateToWeb(scrollToToday = false)
         }
+        registerForegroundNetworkCallback()
+        startForegroundSyncLoop()
         // Always pull/merge fresh Google Sheet changes when returning to the app
         // (with a tiny 2s debounce to avoid double-syncing during cold start).
         val nowMs = System.currentTimeMillis()
         if (repo.storageMode == "google" && nowMs - lastResumeSyncAt > 2_000L) {
             lastResumeSyncAt = nowMs
-            scope.launch {
-                val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
-                if (token != null) {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            repo.syncAllWithGoogle(token, broadcastIfChanged = false)
-                        }
-                        if (webReady) pushStateToWeb(syncStatus = "synced", scrollToToday = false)
-                    } catch (_: Exception) {
-                        // Ignore transient offline refresh failure on resume
-                    }
-                }
-            }
+            syncAllInForeground(forcePushState = true)
         }
     }
 
     override fun onStop() {
         super.onStop()
+        foregroundSyncJob?.cancel()
+        foregroundSyncJob = null
+        unregisterForegroundNetworkCallback()
         try {
             unregisterReceiver(dataUpdatedReceiver)
         } catch (_: IllegalArgumentException) {
             // already unregistered
+        }
+    }
+
+    private fun registerForegroundNetworkCallback() {
+        unregisterForegroundNetworkCallback()
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                runOnUiThread {
+                    if (repo.storageMode != "google") return@runOnUiThread
+                    if (webReady) {
+                        pushStatusToWeb(syncStatus = "saving", offlineOverride = false)
+                    }
+                    syncAllInForeground(forcePushState = true)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                runOnUiThread {
+                    if (repo.storageMode != "google") return@runOnUiThread
+                    if (!repo.isNetworkAvailable() && webReady) {
+                        pushStatusToWeb(
+                            syncStatus = "error",
+                            syncError = "Offline — edits saved locally.",
+                            offlineOverride = true
+                        )
+                    }
+                }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (_: Exception) {
+            networkCallback = null
+        }
+    }
+
+    private fun unregisterForegroundNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+            // already unregistered
+        }
+    }
+
+    private fun startForegroundSyncLoop() {
+        foregroundSyncJob?.cancel()
+        foregroundSyncJob = scope.launch {
+            while (isActive) {
+                delay(60_000L)
+                if (repo.storageMode == "google" && repo.isNetworkAvailable()) {
+                    syncAllInForeground(forcePushState = false)
+                }
+            }
+        }
+    }
+
+    private fun syncAllInForeground(forcePushState: Boolean = false) {
+        if (repo.storageMode != "google") return
+        if (!repo.isNetworkAvailable()) {
+            if (webReady) {
+                pushStatusToWeb(
+                    syncStatus = "error",
+                    syncError = "Offline — edits saved locally.",
+                    offlineOverride = true
+                )
+            }
+            if (repo.hasPendingLocalChanges()) {
+                SyncWorker.enqueueImmediateUpload(applicationContext)
+            } else {
+                SyncWorker.enqueueImmediatePull(applicationContext)
+            }
+            return
+        }
+        scope.launch {
+            val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
+            if (token == null) {
+                if (repo.hasPendingLocalChanges()) {
+                    SyncWorker.enqueueImmediateUpload(applicationContext)
+                }
+                if (webReady) {
+                    pushStatusToWeb(
+                        syncStatus = "error",
+                        syncError = "Session expired — edits saved locally. Tap Sync to reconnect.",
+                        offlineOverride = false
+                    )
+                }
+                return@launch
+            }
+            try {
+                val changed = withContext(Dispatchers.IO) {
+                    repo.syncAllWithGoogle(token, broadcastIfChanged = false)
+                }
+                lastResumeSyncAt = System.currentTimeMillis()
+                if (webReady) {
+                    if (changed || forcePushState) {
+                        pushStateToWeb(syncStatus = "synced", scrollToToday = false, offlineOverride = false)
+                    } else {
+                        pushStatusToWeb(syncStatus = "synced", offlineOverride = false)
+                    }
+                }
+            } catch (e: Exception) {
+                if (repo.hasPendingLocalChanges()) {
+                    SyncWorker.enqueueImmediateUpload(applicationContext)
+                } else {
+                    SyncWorker.enqueueImmediatePull(applicationContext)
+                }
+                if (webReady) {
+                    pushStatusToWeb(
+                        syncStatus = "error",
+                        syncError = e.message ?: "Offline or sync failed — edits saved locally."
+                    )
+                }
+            }
         }
     }
 
@@ -315,14 +437,16 @@ class MainActivity : AppCompatActivity() {
         syncStatus: String = "synced",
         syncError: String? = null,
         authError: String? = null,
-        scrollToToday: Boolean = false
+        scrollToToday: Boolean = false,
+        offlineOverride: Boolean? = null
     ) {
         val json = repo.buildBridgeStateJson(
             authStatusOverride = authStatusOverride,
             syncStatus = syncStatus,
             syncError = syncError,
             authError = authError,
-            scrollToToday = scrollToToday
+            scrollToToday = scrollToToday,
+            offlineOverride = offlineOverride
         )
         val quoted = JSONObject.quote(json)
         runOnUiThread {
@@ -336,12 +460,14 @@ class MainActivity : AppCompatActivity() {
     private fun pushStatusToWeb(
         syncStatus: String = "synced",
         syncError: String? = null,
-        authError: String? = null
+        authError: String? = null,
+        offlineOverride: Boolean? = null
     ) {
         val json = repo.buildBridgeStatusJson(
             syncStatus = syncStatus,
             syncError = syncError,
-            authError = authError
+            authError = authError,
+            offlineOverride = offlineOverride
         )
         val quoted = JSONObject.quote(json)
         runOnUiThread {
@@ -404,6 +530,9 @@ class MainActivity : AppCompatActivity() {
                 pushStateToWeb(authStatusOverride = "ready", syncStatus = "synced", scrollToToday = true)
                 flushPendingDeepLinks()
             } catch (e: Exception) {
+                if (repo.storageMode == "google" && repo.hasPendingLocalChanges()) {
+                    SyncWorker.enqueueImmediateUpload(applicationContext)
+                }
                 pushStateToWeb(
                     authStatusOverride = if (repo.storageMode == "google") "ready" else "signed-out",
                     syncStatus = "error",
@@ -415,6 +544,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncEntriesToGoogle() {
+        if (!repo.isNetworkAvailable()) {
+            entriesSyncInFlight = false
+            entriesSyncPending = false
+            SyncWorker.enqueueImmediateUpload(applicationContext)
+            pushStatusToWeb(
+                syncStatus = "error",
+                syncError = "Offline — edits saved locally.",
+                offlineOverride = true
+            )
+            return
+        }
         if (entriesSyncInFlight) {
             entriesSyncPending = true
             return
@@ -427,7 +567,8 @@ class MainActivity : AppCompatActivity() {
                 if (token == null) {
                     entriesSyncInFlight = false
                     entriesSyncPending = false
-                    pushStatusToWeb(syncStatus = "error", syncError = "Session expired — please sign in again.")
+                    SyncWorker.enqueueImmediateUpload(applicationContext)
+                    pushStatusToWeb(syncStatus = "error", syncError = "Session expired — edits saved locally. Tap Sync to reconnect.")
                     return@launch
                 }
                 val mergedChanged = withContext(Dispatchers.IO) {
@@ -439,10 +580,11 @@ class MainActivity : AppCompatActivity() {
                 if (mergedChanged) {
                     pushStateToWeb(
                         syncStatus = if (needsAnotherPass) "saving" else "synced",
-                        scrollToToday = false
+                        scrollToToday = false,
+                        offlineOverride = false
                     )
                 } else if (!needsAnotherPass) {
-                    pushStatusToWeb(syncStatus = "synced")
+                    pushStatusToWeb(syncStatus = "synced", offlineOverride = false)
                 }
                 if (needsAnotherPass) {
                     syncEntriesToGoogle()
@@ -450,16 +592,29 @@ class MainActivity : AppCompatActivity() {
             } catch (e: GoogleApiException) {
                 entriesSyncInFlight = false
                 entriesSyncPending = false
+                SyncWorker.enqueueImmediateUpload(applicationContext)
                 pushStatusToWeb(syncStatus = "error", syncError = e.message)
             } catch (e: Exception) {
                 entriesSyncInFlight = false
                 entriesSyncPending = false
-                pushStatusToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save to Google Sheets.")
+                SyncWorker.enqueueImmediateUpload(applicationContext)
+                pushStatusToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save to Google Sheets — edits saved locally.")
             }
         }
     }
 
     private fun syncIdeasToGoogle() {
+        if (!repo.isNetworkAvailable()) {
+            ideasSyncInFlight = false
+            ideasSyncPending = false
+            SyncWorker.enqueueImmediateUpload(applicationContext)
+            pushStatusToWeb(
+                syncStatus = "error",
+                syncError = "Offline — edits saved locally.",
+                offlineOverride = true
+            )
+            return
+        }
         if (ideasSyncInFlight) {
             ideasSyncPending = true
             return
@@ -472,7 +627,8 @@ class MainActivity : AppCompatActivity() {
                 if (token == null) {
                     ideasSyncInFlight = false
                     ideasSyncPending = false
-                    pushStatusToWeb(syncStatus = "error", syncError = "Session expired — please sign in again.")
+                    SyncWorker.enqueueImmediateUpload(applicationContext)
+                    pushStatusToWeb(syncStatus = "error", syncError = "Session expired — edits saved locally. Tap Sync to reconnect.")
                     return@launch
                 }
                 val mergedChanged = withContext(Dispatchers.IO) {
@@ -484,10 +640,11 @@ class MainActivity : AppCompatActivity() {
                 if (mergedChanged) {
                     pushStateToWeb(
                         syncStatus = if (needsAnotherPass) "saving" else "synced",
-                        scrollToToday = false
+                        scrollToToday = false,
+                        offlineOverride = false
                     )
                 } else if (!needsAnotherPass) {
-                    pushStatusToWeb(syncStatus = "synced")
+                    pushStatusToWeb(syncStatus = "synced", offlineOverride = false)
                 }
                 if (needsAnotherPass) {
                     syncIdeasToGoogle()
@@ -495,11 +652,73 @@ class MainActivity : AppCompatActivity() {
             } catch (e: GoogleApiException) {
                 ideasSyncInFlight = false
                 ideasSyncPending = false
+                SyncWorker.enqueueImmediateUpload(applicationContext)
                 pushStatusToWeb(syncStatus = "error", syncError = e.message)
             } catch (e: Exception) {
                 ideasSyncInFlight = false
                 ideasSyncPending = false
-                pushStatusToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save Aspirational ideas to Google Sheets.")
+                SyncWorker.enqueueImmediateUpload(applicationContext)
+                pushStatusToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save Aspirational ideas — edits saved locally.")
+            }
+        }
+    }
+
+    private fun syncHabitsToGoogle() {
+        if (!repo.isNetworkAvailable()) {
+            habitsSyncInFlight = false
+            habitsSyncPending = false
+            SyncWorker.enqueueImmediateUpload(applicationContext)
+            pushStatusToWeb(
+                syncStatus = "error",
+                syncError = "Offline — edits saved locally.",
+                offlineOverride = true
+            )
+            return
+        }
+        if (habitsSyncInFlight) {
+            habitsSyncPending = true
+            return
+        }
+        habitsSyncInFlight = true
+        habitsSyncPending = false
+        scope.launch {
+            try {
+                val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
+                if (token == null) {
+                    habitsSyncInFlight = false
+                    habitsSyncPending = false
+                    SyncWorker.enqueueImmediateUpload(applicationContext)
+                    pushStatusToWeb(syncStatus = "error", syncError = "Session expired — edits saved locally. Tap Sync to reconnect.")
+                    return@launch
+                }
+                val mergedChanged = withContext(Dispatchers.IO) {
+                    repo.syncHabitsWithGoogle(token, broadcastIfChanged = false)
+                }
+                val needsAnotherPass = habitsSyncPending || repo.habitsDirty
+                habitsSyncInFlight = false
+                habitsSyncPending = false
+                if (mergedChanged) {
+                    pushStateToWeb(
+                        syncStatus = if (needsAnotherPass) "saving" else "synced",
+                        scrollToToday = false,
+                        offlineOverride = false
+                    )
+                } else if (!needsAnotherPass) {
+                    pushStatusToWeb(syncStatus = "synced", offlineOverride = false)
+                }
+                if (needsAnotherPass) {
+                    syncHabitsToGoogle()
+                }
+            } catch (e: GoogleApiException) {
+                habitsSyncInFlight = false
+                habitsSyncPending = false
+                SyncWorker.enqueueImmediateUpload(applicationContext)
+                pushStatusToWeb(syncStatus = "error", syncError = e.message)
+            } catch (e: Exception) {
+                habitsSyncInFlight = false
+                habitsSyncPending = false
+                SyncWorker.enqueueImmediateUpload(applicationContext)
+                pushStatusToWeb(syncStatus = "error", syncError = e.message ?: "Failed to save Habit Stacks — edits saved locally.")
             }
         }
     }
@@ -509,7 +728,20 @@ class MainActivity : AppCompatActivity() {
             pushStateToWeb(syncStatus = "synced")
             return
         }
-        pushStateToWeb(syncStatus = "saving")
+        if (!repo.isNetworkAvailable()) {
+            pushStatusToWeb(
+                syncStatus = "error",
+                syncError = "Offline — edits saved locally. Will sync automatically when reconnected.",
+                offlineOverride = true
+            )
+            if (repo.hasPendingLocalChanges()) {
+                SyncWorker.enqueueImmediateUpload(applicationContext)
+            } else {
+                SyncWorker.enqueueImmediatePull(applicationContext)
+            }
+            return
+        }
+        pushStateToWeb(syncStatus = "saving", offlineOverride = false)
         scope.launch {
             val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
             if (token != null) {
@@ -585,6 +817,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun saveHabits(habitsJson: String) {
+            val parsed = try {
+                HabitStack.listFromJson(habitsJson)
+            } catch (_: Exception) {
+                return
+            }
+            val isGoogle = repo.storageMode == "google"
+            repo.saveCachedHabits(parsed, markDirty = isGoogle, broadcast = false)
+            if (isGoogle) {
+                runOnUiThread { syncHabitsToGoogle() }
+            } else {
+                pushStatusToWeb(syncStatus = "synced")
+            }
+        }
+
+        @JavascriptInterface
         fun saveSettings(settingsJson: String) {
             val obj = try {
                 JSONObject(settingsJson)
@@ -593,17 +841,28 @@ class MainActivity : AppCompatActivity() {
             }
             val pos = if (obj.optString("ideasPanelPosition", "right") == "left") "left" else "right"
             val collapsed = obj.optBoolean("ideasPanelCollapsed", false)
+            val habitsCollapsed = obj.optBoolean("habitsPanelCollapsed", true)
             repo.ideasPanelPosition = pos
             repo.ideasPanelCollapsed = collapsed
+            repo.habitsPanelCollapsed = habitsCollapsed
             if (repo.storageMode == "google") {
+                repo.settingsDirty = true
+                if (!repo.isNetworkAvailable()) {
+                    SyncWorker.enqueueImmediateUpload(applicationContext)
+                    return
+                }
                 scope.launch {
-                    val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity) ?: return@launch
+                    val token = GoogleAuthManager.getAccessTokenSilently(this@MainActivity)
+                    if (token == null) {
+                        SyncWorker.enqueueImmediateUpload(applicationContext)
+                        return@launch
+                    }
                     try {
                         withContext(Dispatchers.IO) {
-                            repo.syncSettingsToGoogle(token, pos, collapsed)
+                            repo.syncSettingsToGoogle(token, pos, collapsed, habitsCollapsed)
                         }
                     } catch (_: Exception) {
-                        // Best-effort settings sync
+                        SyncWorker.enqueueImmediateUpload(applicationContext)
                     }
                 }
             }

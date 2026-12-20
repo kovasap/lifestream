@@ -123,6 +123,23 @@
    [:path {:d "M6 3.75L10.25 8 6 12.25"
            :stroke "currentColor" :stroke-width "1.6" :stroke-linecap "round" :stroke-linejoin "round"}]])
 
+(defn- icon-chevron-up []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M3.75 10L8 5.75 12.25 10"
+           :stroke "currentColor" :stroke-width "1.6" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
+(defn- icon-chevron-down []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M3.75 6L8 10.25 12.25 6"
+           :stroke "currentColor" :stroke-width "1.6" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
+(defn- icon-layers []
+  [:svg.icon {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M8 2.25L2.25 5.5 8 8.75 13.75 5.5 8 2.25z"
+           :stroke "currentColor" :stroke-width "1.35" :stroke-linejoin "round"}]
+   [:path {:d "M2.25 8.5L8 11.75 13.75 8.5M2.25 11.25L8 14.5 13.75 11.25"
+           :stroke "currentColor" :stroke-width "1.35" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
 (defn- icon-panel-left []
   [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
    [:rect {:x "2" :y "2.75" :width "12" :height "10.5" :rx "1.75"
@@ -221,54 +238,54 @@
       (cond
         offline?
         [:span.sync-pill.is-error
-         {:title "Offline — editing disabled until reconnected to Google Sheets"}
+         {:title "Offline — edits are saved locally and will merge with Google Sheets when back online"}
          [:span.status-dot]
          "Offline"]
 
         (= sync-status :saving)
-        [:span.sync-pill.is-saving [:span.status-dot] "Saving…"]
+        [:span.sync-pill.is-saving [:span.status-dot] "Syncing…"]
 
         (or (= sync-status :error) token-expired?)
         [:span.sync-pill.is-error
-         {:title (or sync-error "Not connected to Google Sheets")}
+         {:title (or sync-error "Not synced with Google Sheets — edits saved locally")}
          [:span.status-dot]
-         (if token-expired? "Session expired" "Sync error")
+         (if token-expired? "Session expired" "Pending sync")
          [:button.inline-link-btn
           {:type "button"
            :on {:click [[:event/stop-propagation]
                         (if token-expired?
                           [:auth/reauthorize-google]
                           [:sheet/refresh])]}}
-          (if token-expired? "Re-sign in" "Retry")]]
+          (if token-expired? "Re-sign in" "Sync now")]]
 
-        (model/read-only? state)
+        (model/disconnected? state)
         [:span.sync-pill.is-error
-         {:title "Not connected to Google Sheet"}
+         {:title "Not connected to Google Sheet — edits saved locally"}
          [:span.status-dot]
-         "Disconnected"]
+         "Offline"]
 
         :else
         [:span.sync-pill.is-synced [:span.status-dot] "Synced"]))))
 
 (defn- read-only-banner [state]
-  (when (model/read-only? state)
+  (when (model/disconnected? state)
     (let [{:keys [token-expired? auth-popup-blocked? offline? sync-error access-token android-mode?]} state
           needs-auth? (or token-expired?
                           (and (not android-mode?) (str/blank? (or access-token ""))))
           popup-blocked? (and (not offline?) (not android-mode?) (boolean auth-popup-blocked?))
           reason (cond
-                   offline? "You appear to be offline."
-                   popup-blocked? "Session expired — click anywhere to reconnect automatically (allow popups for this site for hands-free background refresh)."
-                   needs-auth? "Your Google Sheets session has expired."
-                   (not (str/blank? sync-error)) sync-error
-                   :else "Not connected to your Lifestream Google Sheet.")]
+                   offline? "Offline — edits are saved locally and will automatically merge with Google Sheets when connection is restored."
+                   popup-blocked? "Session expired — edits are saved locally. Click anywhere to reconnect and sync automatically (allow popups for hands-free background refresh)."
+                   needs-auth? "Session expired — edits are saved locally and will merge with Google Sheets once you reconnect."
+                   (not (str/blank? sync-error)) (str sync-error " Edits are saved locally and will merge automatically on reconnect.")
+                   :else "Not connected to Google Sheets — edits are saved locally and will merge automatically on reconnect.")]
       [:div.read-only-banner
        {:role "status"
         :aria-live "polite"
         :on {:click [[:event/stop-propagation]]}}
        [:div.read-only-banner-text
-        (icon-lock)
-        [:span [:strong "Read-only: "] reason (when-not popup-blocked? " Editing is disabled until connected to Google Sheets.")]]
+        (icon-refresh)
+        [:span [:strong "Local sync queue: "] reason]]
        (when-not offline?
          [:button.btn.btn-sm.read-only-action-btn
           {:type "button"
@@ -279,7 +296,7 @@
           (cond
             popup-blocked? "Reconnect now"
             needs-auth? "Re-sign in"
-            :else "Reconnect")])])))
+            :else "Sync now")])])))
 
 (defn- header-more-menu [state read-only?]
   (let [{:keys [storage-mode spreadsheet-id open-dropdown android-mode?]} state
@@ -1907,6 +1924,291 @@
                                :today today}))
             visible)])])]))
 
+;; --- Habit Stack Panel (Clamped to Bottom on Same Side as Aspirational, Collapsed by Default) ---
+
+(defn- habit-composer-card [{:keys [timing trigger actions]}]
+  (let [eff-timing (model/normalize-habit-timing timing)
+        acts (vec (if (seq actions) actions [""]))
+        can-submit? (or (not (str/blank? trigger))
+                        (boolean (some #(not (str/blank? %)) acts)))]
+    [:div.habit-composer-card
+     {:on {:click [[:event/stop-propagation]]}}
+     [:div.habit-form-row
+      [:select.meta-select.habit-timing-select
+       {:aria-label "Habit timing"
+        :value eff-timing
+        :on {:click [[:event/stop-propagation]]
+             :change [[:habit/composer-update-timing :event/target.value]]}}
+       (for [{:keys [value label]} model/habit-timing-options]
+         [:option {:replicant/key value
+                   :value value
+                   :selected (= value eff-timing)}
+          label])]
+      [:span.habit-phrase "I"]
+      [:input.meta-input.habit-trigger-input
+       {:type "text"
+        :placeholder "e.g. pour my morning coffee"
+        :aria-label "Habit trigger"
+        :value (or trigger "")
+        :replicant/on-mount [[:dom/focus-end :dom/node]]
+        :on {:input [[:habit/composer-update-trigger :event/target.value]]
+             :keydown [[:habit/composer-keydown -1 :event/key :event/meta-or-ctrl?]]}}]]
+     [:div.habit-steps-header
+      [:span.habit-phrase ", I should:"]]
+     [:div.habit-steps-editor
+      (map-indexed
+       (fn [idx step]
+         [:div.habit-step-row {:replicant/key idx}
+          [:span.habit-step-num (str (inc idx) ".")]
+          [:input.meta-input.habit-step-input
+           {:type "text"
+            :placeholder (if (zero? idx) "e.g. drink a glass of water" "next stacked habit…")
+            :aria-label (str "Habit step " (inc idx))
+            :value (or step "")
+            :on {:input [[:habit/composer-update-action idx :event/target.value]]
+                 :keydown [[:habit/composer-keydown idx :event/key :event/meta-or-ctrl?]]}}]
+          (when (> (count acts) 1)
+            [:button.icon-btn.btn-xs.habit-step-remove
+             {:type "button"
+              :title "Remove step"
+              :aria-label (str "Remove step " (inc idx))
+              :on {:click [[:event/stop-propagation] [:habit/composer-remove-action idx]]}}
+             "×"])])
+       acts)
+      [:button.inline-link-btn.habit-add-step-btn
+       {:type "button"
+        :on {:click [[:event/stop-propagation] [:habit/composer-add-action]]}}
+       "+ Add step"]]
+     [:div.editor-footer
+      [:span.editor-hint "⌘/Ctrl + Enter to save"]
+      [:div.editor-footer-right
+       [:button.btn.btn-ghost.btn-sm
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:habit/composer-cancel]]}}
+        "Cancel"]
+       [:button.btn.btn-primary.btn-sm
+        {:type "button"
+         :disabled (not can-submit?)
+         :on {:click [[:event/stop-propagation] [:habit/composer-submit]]}}
+        "Add"]]]]))
+
+(defn- habit-card
+  [habit {:keys [idx total-count is-editing? read-only? dragging-habit-id drag-over-habit-id]}]
+  (let [{:keys [id timing trigger actions]} habit
+        eff-timing (model/normalize-habit-timing timing)
+        acts (vec (if (seq actions) actions [""]))
+        non-blank-acts (model/parse-habit-actions acts false)
+        can-up? (> idx 0)
+        can-down? (< idx (dec total-count))
+        editing-active? (and is-editing? (not read-only?))]
+    [:div.habit-card
+     {:replicant/key id
+      :class [(when editing-active? "is-editing")
+              (when read-only? "is-read-only")
+              (when (= dragging-habit-id id) "is-dragging")
+              (when (= drag-over-habit-id id) "is-drag-over")]
+      :draggable (if read-only? "false" "true")
+      :title (if read-only?
+               "Read-only — connect to Google Sheets to edit"
+               "Click or hover to edit · Drag to reorder")
+      :on (if read-only?
+            {:click [[:event/stop-propagation]]}
+            {:mouseenter [[:habit/hover-enter id]]
+             :click [[:event/stop-propagation] [:habit/select id]]
+             :dragstart [[:event/set-drag-data id] [:habit/drag-start id]]
+             :dragover [[:event/prevent-default] [:event/stop-propagation] [:habit/drag-over id]]
+             :drop [[:event/prevent-default] [:event/stop-propagation] [:habit/drop id]]
+             :dragend [[:habit/drag-end]]})}
+     (if editing-active?
+       [:div.habit-card-editor
+        {:on {:click [[:event/stop-propagation]]}}
+        [:div.habit-form-row
+         [:select.meta-select.habit-timing-select
+          {:aria-label "Habit timing"
+           :value eff-timing
+           :on {:click [[:event/stop-propagation]]
+                :focus [[:habit/pin-editor]]
+                :blur [[:habit/unpin-editor]]
+                :change [[:habit/update-timing id :event/target.value]]}}
+          (for [{:keys [value label]} model/habit-timing-options]
+            [:option {:replicant/key value
+                      :value value
+                      :selected (= value eff-timing)}
+             label])]
+         [:span.habit-phrase "I"]
+         [:input.meta-input.habit-trigger-input
+          {:type "text"
+           :placeholder "trigger habit…"
+           :aria-label "Habit trigger"
+           :value (or trigger "")
+           :on {:focus [[:habit/pin-editor]]
+                :blur [[:habit/unpin-editor]]
+                :input [[:habit/update-trigger id :event/target.value]]
+                :keydown [[:habit/editor-keydown :event/key :event/meta-or-ctrl?]]}}]]
+        [:div.habit-steps-header
+         [:span.habit-phrase ", I should:"]]
+        [:div.habit-steps-editor
+         (map-indexed
+          (fn [step-idx step]
+            [:div.habit-step-row {:replicant/key step-idx}
+             [:span.habit-step-num (str (inc step-idx) ".")]
+             [:input.meta-input.habit-step-input
+              {:type "text"
+               :placeholder "stacked habit…"
+               :aria-label (str "Habit step " (inc step-idx))
+               :value (or step "")
+               :on {:focus [[:habit/pin-editor]]
+                    :blur [[:habit/unpin-editor]]
+                    :input [[:habit/update-action id step-idx :event/target.value]]
+                    :keydown [[:habit/editor-keydown :event/key :event/meta-or-ctrl?]]}}]
+             (when (> (count acts) 1)
+               [:button.icon-btn.btn-xs.habit-step-remove
+                {:type "button"
+                 :title "Remove step"
+                 :aria-label (str "Remove step " (inc step-idx))
+                 :on {:click [[:event/stop-propagation] [:habit/remove-action id step-idx]]}}
+                "×"])])
+          acts)
+         [:button.inline-link-btn.habit-add-step-btn
+          {:type "button"
+           :on {:click [[:event/stop-propagation] [:habit/add-action id]]}}
+          "+ Add step"]]
+        [:div.habit-editor-footer
+         [:div.editor-footer-left
+          [:button.btn.btn-danger-ghost.btn-sm
+           {:type "button"
+            :on {:click [[:event/stop-propagation] [:habit/delete id]]}}
+           (icon-trash)
+           [:span "Delete"]]
+          (when (> total-count 1)
+            [:div.reorder-group
+             [:button.icon-btn.btn-xs
+              {:type "button"
+               :disabled (not can-up?)
+               :title "Move habit stack up"
+               :on {:click [[:event/stop-propagation] [:habit/move-direction id :up]]}}
+              (icon-arrow-up)]
+             [:button.icon-btn.btn-xs
+              {:type "button"
+               :disabled (not can-down?)
+               :title "Move habit stack down"
+               :on {:click [[:event/stop-propagation] [:habit/move-direction id :down]]}}
+              (icon-arrow-down)]])]
+         [:button.btn.btn-ghost.btn-sm
+          {:type "button"
+           :on {:click [[:event/stop-propagation] [:entry/close-editor]]}}
+          "Done"]]]
+       [:div.habit-card-main
+        (when-not read-only?
+          [:span.drag-grip {:aria-hidden "true"} (icon-grip)])
+        [:div.habit-sentence
+         [:span.habit-phrase (str (model/habit-timing-label eff-timing) " I ")]
+         [:span.habit-blank.habit-trigger
+          (if (str/blank? trigger) "…" trigger)]
+         [:span.habit-phrase ", I should "]
+         (if (empty? non-blank-acts)
+           [:span.habit-blank.habit-step "…"]
+           (interpose
+            [:span.habit-sep ", "]
+            (map-indexed
+             (fn [i step]
+               [:span.habit-blank.habit-step {:replicant/key i} step])
+             non-blank-acts)))]
+        (when (and (> total-count 1) (not read-only?))
+          [:div.entry-actions.idea-reorder-quick
+           {:on {:click [[:event/stop-propagation]]}}
+           [:button.icon-btn.btn-xs
+            {:type "button"
+             :disabled (not can-up?)
+             :title "Move up"
+             :aria-label "Move habit stack up"
+             :on {:click [[:event/stop-propagation] [:habit/move-direction id :up]]}}
+            (icon-arrow-up)]
+           [:button.icon-btn.btn-xs
+            {:type "button"
+             :disabled (not can-down?)
+             :title "Move down"
+             :aria-label "Move habit stack down"
+             :on {:click [[:event/stop-propagation] [:habit/move-direction id :down]]}}
+            (icon-arrow-down)]])])]))
+
+(defn- habit-stack-panel [state read-only? both-collapsed?]
+  (let [{:keys [habits editing-habit-id habit-composer dragging-habit-id drag-over-habit-id
+                ideas-panel-position habits-panel-collapsed?]} state
+        total (count habits)
+        pos (model/normalize-ideas-panel-position ideas-panel-position)
+        on-left? (= pos :left)
+        collapsed? (if (some? habits-panel-collapsed?) (boolean habits-panel-collapsed?) true)]
+    [:aside.habits-panel
+     {:aria-label "Habit stack"
+      :class [(when collapsed? "is-collapsed")
+              (when (and collapsed? both-collapsed?) "is-rail")
+              (if on-left? "is-pos-left" "is-pos-right")]
+      :on (when collapsed?
+            {:click [[:event/stop-propagation] [:ui/toggle-habits-panel-collapsed]]})}
+     (cond
+       (and collapsed? both-collapsed?)
+       [:div.habits-collapsed-rail
+        [:button.icon-btn.habits-expand-btn
+         {:type "button"
+          :title "Expand Habit Stack"
+          :aria-label "Expand Habit Stack"
+          :on {:click [[:event/stop-propagation] [:ui/toggle-habits-panel-collapsed]]}}
+         (if on-left? (icon-chevron-right) (icon-chevron-left))]
+        [:span.habits-rail-icon (icon-layers)]
+        [:span.habits-count-pill (str total)]
+        [:span.habits-rail-label "Habit Stack"]]
+
+       collapsed?
+       [:div.habits-collapsed-bar
+        [:div.habits-panel-title-group
+         (icon-layers)
+         [:h2.habits-panel-title "Habit Stack"]
+         [:span.habits-count-pill (str total)]]
+        [:button.icon-btn.habits-expand-btn
+         {:type "button"
+          :title "Expand Habit Stack"
+          :aria-label "Expand Habit Stack"
+          :on {:click [[:event/stop-propagation] [:ui/toggle-habits-panel-collapsed]]}}
+         (icon-chevron-up)]]
+
+       :else
+       [:div.habits-panel-body
+        [:div.habits-panel-header
+         [:div.habits-panel-title-group
+          (icon-layers)
+          [:h2.habits-panel-title "Habit Stack"]
+          [:span.habits-count-pill (str total)]]
+         [:div.habits-panel-header-actions
+          [:button.btn.btn-secondary.btn-sm.habits-add-btn
+           {:type "button"
+            :disabled read-only?
+            :title (when read-only? "Connect to Google Sheets to add habit stacks")
+            :on {:click [[:event/stop-propagation] [:habit/open-composer]]}}
+           (icon-plus)
+           [:span "Stack"]]
+          [:button.icon-btn.habits-collapse-btn
+           {:type "button"
+            :title "Collapse Habit Stack"
+            :aria-label "Collapse Habit Stack"
+            :on {:click [[:event/stop-propagation] [:ui/toggle-habits-panel-collapsed]]}}
+           (icon-chevron-down)]]]
+
+        (when (and habit-composer (not read-only?))
+          (habit-composer-card habit-composer))
+
+        (when (seq habits)
+          [:div.habits-stack
+           (map-indexed
+            (fn [idx h]
+              (habit-card h {:idx idx
+                             :total-count total
+                             :is-editing? (= editing-habit-id (:id h))
+                             :read-only? read-only?
+                             :dragging-habit-id dragging-habit-id
+                             :drag-over-habit-id drag-over-habit-id}))
+            habits)])])]))
+
 ;; --- Toast Notification ---
 
 (defn- toast-banner [toast]
@@ -1922,6 +2224,11 @@
        [:button.toast-action
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/undo-delete-idea]]}}
+        "Undo"])
+     (when (:undo-delete-habit? toast)
+       [:button.toast-action
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:ui/undo-delete-habit]]}}
         "Undo"])
      (when (:undo-end-series? toast)
        [:button.toast-action
@@ -1978,7 +2285,14 @@
         past-days (filter :past? days)
         from-today-days (remove :past? days)
         active-pane (or (:active-mobile-pane state) :stream)
-        ideas-count (count (model/visible-ideas (:ideas state) {:active-tags (:active-tags state)}))]
+        ideas-count (count (model/visible-ideas (:ideas state) {:active-tags (:active-tags state)}))
+        ideas-pos (model/normalize-ideas-panel-position (:ideas-panel-position state))
+        on-left? (= ideas-pos :left)
+        ideas-collapsed? (and (not (:android-mode? state)) (boolean (:ideas-panel-collapsed? state)))
+        habits-collapsed? (if (some? (:habits-panel-collapsed? state))
+                            (boolean (:habits-panel-collapsed? state))
+                            true)
+        both-collapsed? (and (not (:android-mode? state)) ideas-collapsed? habits-collapsed?)]
     [:div.app-shell
      {:class [(when (:android-mode? state) "is-android-app")
               (when read-only? "is-read-only")]
@@ -2011,10 +2325,8 @@
      [:div.workspace-viewport
       {:class (if (= active-pane :ideas) "is-pane-ideas" "is-pane-stream")}
       [:div.workspace-track
-       {:class [(when (= :left (model/normalize-ideas-panel-position (:ideas-panel-position state)))
-                  "is-ideas-left")
-                (when (and (not (:android-mode? state)) (:ideas-panel-collapsed? state))
-                  "is-ideas-collapsed")]}
+       {:class [(when on-left? "is-ideas-left")
+                (when both-collapsed? "is-ideas-collapsed")]}
        [:main.feed-container
         [:div.feed-edge-control.edge-top
          [:button.btn.btn-subtle
@@ -2040,7 +2352,13 @@
             (str "↓ Load later days (" later-count " later)")
             "↓ Load later days")]]]
 
-       (aspirational-panel state mru-tags read-only?)]]
+       [:div.side-panels-column
+        {:class [(when both-collapsed? "is-both-collapsed")
+                 (when ideas-collapsed? "is-ideas-collapsed")
+                 (when habits-collapsed? "is-habits-collapsed")
+                 (if on-left? "is-pos-left" "is-pos-right")]}
+        (aspirational-panel state mru-tags read-only?)
+        (habit-stack-panel state read-only? both-collapsed?)]]]
 
      (when-not read-only?
        (modal-composer (:composer state) mru-tags (:tag-colors state) (:open-dropdown state)))

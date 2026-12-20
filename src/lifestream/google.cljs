@@ -8,6 +8,8 @@
 (def ^:private last-col "L")
 (def ^:private default-ideas-sheet-title "Aspirational")
 (def ^:private ideas-last-col "G")
+(def ^:private default-habits-sheet-title "Habit Stacks")
+(def ^:private habits-last-col "G")
 (def ^:private default-settings-sheet-title "Settings")
 (def ^:private settings-last-col "C")
 
@@ -53,6 +55,15 @@
                  (-> (vec r)
                      (update 0 safe-user-entered-text)
                      (update 2 safe-user-entered-text)))
+               data-rows))))
+
+(defn- habits-rows-for-user-entered [rows]
+  (let [[header & data-rows] rows]
+    (into [header]
+          (map (fn [r]
+                 (-> (vec r)
+                     (update 0 safe-user-entered-text)
+                     (update 1 safe-user-entered-text)))
                data-rows))))
 
 (defn- api-fetch [access-token url {:keys [method body] :or {method "GET"}}]
@@ -590,6 +601,122 @@
                           :ideas (model/rows->ideas rows)
                           :ideas-row-count (count rows)})))))))))
 
+(defn- build-habits-styling-requests [sheet-id]
+  (let [grid (fn [r1 r2 c1 c2]
+               (cond-> {:sheetId sheet-id
+                        :startRowIndex r1
+                        :startColumnIndex c1
+                        :endColumnIndex c2}
+                 r2 (assoc :endRowIndex r2)))]
+    [{:updateSheetProperties
+      {:properties {:sheetId sheet-id
+                    :gridProperties {:frozenRowCount 1}}
+       :fields "gridProperties.frozenRowCount"}}
+     {:repeatCell
+      {:range (grid 0 1 0 7)
+       :cell {:userEnteredFormat
+              {:backgroundColor {:red 0.937 :green 0.976 :blue 0.969}
+               :textFormat {:bold true
+                            :fontSize 10
+                            :foregroundColor {:red 0.11 :green 0.098 :blue 0.09}}
+               :verticalAlignment "MIDDLE"
+               :borders {:bottom {:style "SOLID"
+                                  :color {:red 0.80 :green 0.82 :blue 0.85}}}}}
+       :fields "userEnteredFormat(backgroundColor,textFormat,verticalAlignment,borders)"}}
+     {:repeatCell
+      {:range (grid 1 nil 0 7)
+       :cell {:userEnteredFormat {:verticalAlignment "TOP"}}
+       :fields "userEnteredFormat.verticalAlignment"}}
+     {:repeatCell
+      {:range (grid 1 nil 0 2)
+       :cell {:userEnteredFormat {:wrapStrategy "WRAP"}}
+       :fields "userEnteredFormat.wrapStrategy"}}
+     {:repeatCell
+      {:range (grid 1 nil 2 6)
+       :cell {:userEnteredFormat
+              {:textFormat {:foregroundColor {:red 0.45 :green 0.43 :blue 0.41}
+                            :fontSize 9}}}
+       :fields "userEnteredFormat.textFormat"}}
+     (col-width-req sheet-id 0 260)
+     (col-width-req sheet-id 1 420)
+     (col-width-req sheet-id 2 70)
+     (col-width-req sheet-id 3 180)
+     (col-width-req sheet-id 4 165)
+     (col-width-req sheet-id 5 165)
+     (col-width-req sheet-id 6 85)]))
+
+(defn- apply-habits-styling! [access-token spreadsheet-id sheet-id]
+  (if (nil? sheet-id)
+    (js/Promise.resolve nil)
+    (let [url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                   (js/encodeURIComponent spreadsheet-id)
+                   ":batchUpdate")]
+      (-> (api-fetch access-token url
+                     {:method "POST"
+                      :body {:requests (build-habits-styling-requests sheet-id)}})
+          (.catch (fn [_] nil))))))
+
+(defn- write-habits-header-row [access-token spreadsheet-id sheet-title]
+  (let [rng (a1-range sheet-title (str "A1:" habits-last-col "1"))
+        url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                 (js/encodeURIComponent spreadsheet-id)
+                 "/values/"
+                 (js/encodeURIComponent rng)
+                 "?valueInputOption=RAW")]
+    (api-fetch access-token url
+               {:method "PUT"
+                :body {:range rng
+                       :majorDimension "ROWS"
+                       :values [model/habits-sheet-headers]}})))
+
+(defn- add-habits-sheet! [access-token spreadsheet-id]
+  (let [url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                 (js/encodeURIComponent spreadsheet-id)
+                 ":batchUpdate")]
+    (-> (api-fetch access-token url
+                   {:method "POST"
+                    :body {:requests [{:addSheet {:properties {:title default-habits-sheet-title
+                                                               :gridProperties {:frozenRowCount 1}}}}]}})
+        (.then (fn [res]
+                 (let [props (get-in res [:replies 0 :addSheet :properties])
+                       sid (:sheetId props)
+                       title (or (:title props) default-habits-sheet-title)]
+                   (-> (write-habits-header-row access-token spreadsheet-id title)
+                       (.then (fn [_] (apply-habits-styling! access-token spreadsheet-id sid)))
+                       (.then (fn [_]
+                                {:habits-sheet-title title
+                                 :habits []
+                                 :habits-row-count 1})))))))))
+
+(defn- load-habits-tab [access-token spreadsheet-id sheets]
+  (let [habits-sheet (some #(when (= (str/lower-case (or (get-in % [:properties :title]) ""))
+                                     (str/lower-case default-habits-sheet-title))
+                              %)
+                           sheets)]
+    (if-not habits-sheet
+      (add-habits-sheet! access-token spreadsheet-id)
+      (let [props (:properties habits-sheet)
+            title (or (:title props) default-habits-sheet-title)
+            sid (:sheetId props)
+            rng (a1-range title (str "A1:" habits-last-col))
+            vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                          (js/encodeURIComponent spreadsheet-id)
+                          "/values/"
+                          (js/encodeURIComponent rng))]
+        (-> (api-fetch access-token vals-url {})
+            (.then (fn [val-res]
+                     (let [rows (or (:values val-res) [])]
+                       (if (empty? rows)
+                         (-> (write-habits-header-row access-token spreadsheet-id title)
+                             (.then (fn [_] (apply-habits-styling! access-token spreadsheet-id sid)))
+                             (.then (fn [_]
+                                      {:habits-sheet-title title
+                                       :habits []
+                                       :habits-row-count 1})))
+                         {:habits-sheet-title title
+                          :habits (model/rows->habits rows)
+                          :habits-row-count (count rows)})))))))))
+
 (defn- find-lifestream-spreadsheet [access-token]
   (let [q (str "name = '" spreadsheet-name "' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false")
         url (str "https://www.googleapis.com/drive/v3/files?q="
@@ -612,6 +739,8 @@
                                                   :gridProperties {:frozenRowCount 1}}}
                                     {:properties {:title default-ideas-sheet-title
                                                   :gridProperties {:frozenRowCount 1}}}
+                                    {:properties {:title default-habits-sheet-title
+                                                  :gridProperties {:frozenRowCount 1}}}
                                     {:properties {:title default-settings-sheet-title
                                                   :gridProperties {:frozenRowCount 1}}}]}})
         (.then (fn [sheet]
@@ -622,7 +751,10 @@
                        ideas-props (get-in sheet [:sheets 1 :properties])
                        ideas-title (or (:title ideas-props) default-ideas-sheet-title)
                        ideas-sheet-id (:sheetId ideas-props)
-                       settings-props (get-in sheet [:sheets 2 :properties])
+                       habits-props (get-in sheet [:sheets 2 :properties])
+                       habits-title (or (:title habits-props) default-habits-sheet-title)
+                       habits-sheet-id (:sheetId habits-props)
+                       settings-props (get-in sheet [:sheets 3 :properties])
                        settings-title (or (:title settings-props) default-settings-sheet-title)
                        settings-sheet-id (:sheetId settings-props)]
                    (-> (js/Promise.all
@@ -630,6 +762,8 @@
                                  (.then (fn [_] (apply-sheet-styling! access-token sid sheet-id))))
                              (-> (write-ideas-header-row access-token sid ideas-title)
                                  (.then (fn [_] (apply-ideas-styling! access-token sid ideas-sheet-id))))
+                             (-> (write-habits-header-row access-token sid habits-title)
+                                 (.then (fn [_] (apply-habits-styling! access-token sid habits-sheet-id))))
                              (-> (write-settings-header-row access-token sid settings-title)
                                  (.then (fn [_] (apply-settings-styling! access-token sid settings-sheet-id))))])
                        (.then (fn [_]
@@ -640,6 +774,9 @@
                                  :ideas-sheet-title ideas-title
                                  :ideas []
                                  :ideas-row-count 1
+                                 :habits-sheet-title habits-title
+                                 :habits []
+                                 :habits-row-count 1
                                  :settings-sheet-title settings-title
                                  :settings {}
                                  :settings-row-count 1
@@ -700,14 +837,19 @@
                                              {:ideas-sheet-title default-ideas-sheet-title
                                               :ideas []
                                               :ideas-row-count 1})))
+                       habits-p (-> (load-habits-tab access-token spreadsheet-id sheets)
+                                    (.catch (fn [_]
+                                              {:habits-sheet-title default-habits-sheet-title
+                                               :habits []
+                                               :habits-row-count 1})))
                        settings-p (-> (load-settings-tab access-token spreadsheet-id sheets)
                                       (.catch (fn [_]
                                                 {:settings-sheet-title default-settings-sheet-title
                                                  :settings {}
                                                  :settings-row-count 1})))]
-                   (-> (js/Promise.all #js [entries-p ideas-p settings-p])
-                       (.then (fn [triple]
-                                (merge (aget triple 0) (aget triple 1) (aget triple 2)))))))))))
+                   (-> (js/Promise.all #js [entries-p ideas-p habits-p settings-p])
+                       (.then (fn [quad]
+                                (merge (aget quad 0) (aget quad 1) (aget quad 2) (aget quad 3)))))))))))
 
 (defn load-or-create-lifestream!
   "Finds the user's 'Lifestream' Google Sheet and loads it, or creates one if it doesn't exist.
@@ -763,6 +905,58 @@
                  (let [rows (or (:values val-res) [])]
                    {:ideas (model/rows->ideas rows)
                     :row-count (max 1 (count rows))}))))))
+
+(defn fetch-habits!
+  "Fetches the latest rows from the Habit Stacks tab for 3-way merge before writing."
+  [access-token spreadsheet-id habits-sheet-title]
+  (let [title (or habits-sheet-title default-habits-sheet-title)
+        rng (a1-range title (str "A1:" habits-last-col))
+        vals-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                      (js/encodeURIComponent spreadsheet-id)
+                      "/values/"
+                      (js/encodeURIComponent rng))]
+    (-> (api-fetch access-token vals-url {})
+        (.then (fn [val-res]
+                 (let [rows (or (:values val-res) [])]
+                   {:habits (model/rows->habits rows)
+                    :row-count (max 1 (count rows))}))))))
+
+(defn save-habits!
+  "Writes all habit stacks to the Habit Stacks tab (creating it if missing) and clears trailing rows."
+  [access-token spreadsheet-id habits-sheet-title habits prev-row-count]
+  (let [title (or habits-sheet-title default-habits-sheet-title)
+        rows (habits-rows-for-user-entered (model/habits->rows habits))
+        new-count (count rows)
+        write-rng (a1-range title (str "A1:" habits-last-col new-count))
+        write-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                       (js/encodeURIComponent spreadsheet-id)
+                       "/values/"
+                       (js/encodeURIComponent write-rng)
+                       "?valueInputOption=USER_ENTERED")
+        do-write
+        (fn []
+          (-> (api-fetch access-token write-url
+                         {:method "PUT"
+                          :body {:range write-rng
+                                 :majorDimension "ROWS"
+                                 :values rows}})
+              (.then (fn [_]
+                       (if (> (or prev-row-count 0) new-count)
+                         (let [clear-rng (a1-range title (str "A" (inc new-count) ":" habits-last-col prev-row-count))
+                               clear-url (str "https://sheets.googleapis.com/v4/spreadsheets/"
+                                              (js/encodeURIComponent spreadsheet-id)
+                                              "/values/"
+                                              (js/encodeURIComponent clear-rng)
+                                              ":clear")]
+                           (-> (api-fetch access-token clear-url {:method "POST" :body {}})
+                               (.then (fn [_] {:row-count new-count}))))
+                         {:row-count new-count})))))]
+    (-> (do-write)
+        (.catch (fn [err]
+                  (if (= 400 (:status (ex-data err)))
+                    (-> (add-habits-sheet! access-token spreadsheet-id)
+                        (.then (fn [_] (do-write))))
+                    (js/Promise.reject err)))))))
 
 (defn fetch-settings!
   "Fetches the latest rows from the Settings tab."

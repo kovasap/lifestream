@@ -385,36 +385,78 @@
       (is (= 2 (count (:ideas s8))))
       (is (= :ideas (:active-mobile-pane s9))))))
 
-(deftest read-only-when-disconnected-from-google-sheet-test
-  (testing "editing and mutations are blocked when disconnected in Google Sheet mode"
-    (let [connected (assoc (actions/initial-state {:today "2026-12-14" :client-id "cid-1"})
+(deftest offline-editing-and-reconnect-sync-test
+  (testing "editing is allowed when disconnected in Google Sheet mode and auto-syncs on reconnect"
+    (let [t1 (model/make-entry {:id "t1" :type :task :date "2026-12-14" :text "Ship" :updated-at "2026-12-14T08:00:00Z"})
+          connected (assoc (actions/initial-state {:today "2026-12-14" :client-id "cid-1"})
                            :storage-mode :google
                            :auth-status :ready
                            :access-token "tok"
                            :spreadsheet-id "sheet-1"
                            :sync-status :synced
-                           :entries [(model/make-entry {:id "t1" :type :task :date "2026-12-14" :text "Ship"})])
+                           :entries [t1]
+                           :synced-entries [t1])
+          signed-out (assoc connected :auth-status :signed-out)
           expired (assoc connected :token-expired? true)
           offline (assoc connected :offline? true)
           sync-err (assoc connected :sync-status :error)
           no-sheet (assoc connected :spreadsheet-id nil)]
+      (is (false? (model/disconnected? connected)))
+      (is (true? (model/disconnected? expired)))
+      (is (true? (model/disconnected? offline)))
+      (is (true? (model/disconnected? sync-err)))
+      (is (true? (model/disconnected? no-sheet)))
+      ;; Editing stays unlocked once signed in, even when offline or expired
       (is (false? (model/read-only? connected)))
-      (is (true? (model/read-only? expired)))
-      (is (true? (model/read-only? offline)))
-      (is (true? (model/read-only? sync-err)))
-      (is (true? (model/read-only? no-sheet)))
-      ;; Mutating actions are blocked when disconnected
-      (is (= expired (:state (actions/plan-action expired [:entry/toggle-task "t1" "2026-12-14"]))))
-      (is (= expired (:state (actions/plan-action expired [:entry/update-field "t1" :text "Changed"]))))
-      (is (= expired (:state (actions/plan-action expired [:composer/open-top :task]))))
-      (is (= expired (:state (actions/plan-action expired [:idea/open-composer]))))
-      (is (= expired (:state (actions/plan-action expired [:entry/hover-enter "t1" "t1"]))))
-      ;; Re-sign in and sign out remain allowed
-      (is (seq (:effects (actions/plan-action expired [:auth/reauthorize-google]))))
-      ;; Going offline closes any open editor/composer
-      (let [{s-off :state} (actions/plan-action (assoc connected :editing-id "t1") [:system/set-online false])]
+      (is (false? (model/read-only? expired)))
+      (is (false? (model/read-only? offline)))
+      (is (false? (model/read-only? sync-err)))
+      (is (false? (model/read-only? no-sheet)))
+      (is (true? (model/read-only? signed-out)))
+      ;; Mutating actions work offline and preserve open editors
+      (let [{s-toggled :state} (actions/plan-action offline [:entry/toggle-task "t1" "2026-12-14"])
+            {s-edited :state} (actions/plan-action offline [:entry/update-field "t1" :text "Ship offline"])
+            {s-comp :state} (actions/plan-action offline [:composer/open-top :task])
+            {s-idea :state} (actions/plan-action offline [:idea/open-composer])
+            {s-off :state} (actions/plan-action (assoc connected :editing-id "t1") [:system/set-online false])
+            {s-fail :state} (actions/plan-action (assoc s-edited :editing-id "t1")
+                                                 [:sheet/sync-failed {:message "Network error" :unauthorized? false}])
+            {s-online :state eff-online :effects} (actions/plan-action (assoc s-fail :offline? true)
+                                                                       [:system/set-online true])]
+        (is (true? (:completed (model/find-entry (:entries s-toggled) "t1"))))
+        (is (= "Ship offline" (:text (model/find-entry (:entries s-edited) "t1"))))
+        (is (some? (:composer s-comp)))
+        (is (some? (:idea-composer s-idea)))
+        ;; Going offline or failing sync does NOT kick user out of open editor
         (is (true? (:offline? s-off)))
-        (is (nil? (:editing-id s-off)))))))
+        (is (= "t1" (:editing-id s-off)))
+        (is (= "t1" (:editing-id s-fail)))
+        (is (true? (:dirty? s-fail)))
+        ;; Reconnecting immediately flushes dirty local edits via 3-way merge sync
+        (is (false? (:offline? s-online)))
+        (is (some #(= [:effect/sync-entries {:immediate? true}] %) eff-online)))
+      ;; Re-sign in remains allowed
+      (is (seq (:effects (actions/plan-action expired [:auth/reauthorize-google]))))))
+
+  (testing "android state push 3-way merges incoming remote changes with unsaved local WebView typing"
+    (let [t1 (model/make-entry {:id "t1" :type :task :date "2026-12-14" :text "Desktop edit" :completed false :updated-at "2026-12-14T08:00:00Z"})
+          t2 (model/make-entry {:id "t2" :type :task :date "2026-12-14" :text "Phone edit" :completed false :updated-at "2026-12-14T08:00:00Z"})
+          s0 (assoc (actions/initial-state {:today "2026-12-14" :android? true})
+                    :storage-mode :google
+                    :auth-status :ready
+                    :entries [t1 (assoc t2 :text "Phone edit typing..." :updated-at "2026-12-14T09:05:00Z")]
+                    :synced-entries [t1 t2]
+                    :dirty? true)
+          remote-push [(assoc t1 :completed true :updated-at "2026-12-14T09:00:00Z") t2]
+          {s1 :state} (actions/plan-action s0 [:android/state-pushed {:storage-mode :google
+                                                                      :auth-status :ready
+                                                                      :entries remote-push
+                                                                      :offline? false
+                                                                      :pending-sync? false
+                                                                      :sync-status :synced}])]
+      (is (true? (:completed (model/find-entry (:entries s1) "t1"))))
+      (is (= "Phone edit typing..." (:text (model/find-entry (:entries s1) "t2"))))
+      (is (true? (:dirty? s1))))))
 
 (deftest complete-and-end-recurring-task-series-test
   (testing "completing and stopping a recurring task keeps past data and removes future occurrences"
@@ -509,3 +551,58 @@
       (is (= :left (:ideas-panel-position s-loaded)))
       (is (true? (:ideas-panel-collapsed? s-loaded)))
       (is (some #(= :effect/save-prefs (first %)) eff-loaded)))))
+
+(deftest habit-stack-lifecycle-and-collapsed-default-test
+  (testing "habit stack persists expanded/collapsed state to Settings (including offline reconnect) and supports After/Before timing + multi-step CRUD"
+    (let [s0 (assoc (actions/initial-state {:today "2026-12-18" :client-id "cid-1"})
+                    :storage-mode :google
+                    :auth-status :ready
+                    :access-token "tok"
+                    :spreadsheet-id "sheet-1"
+                    :sync-status :synced)
+          ;; Collapsed by default; expanding updates sheet-settings and marks settings dirty
+          {s-exp :state eff-exp :effects} (actions/plan-action s0 [:ui/toggle-habits-panel-collapsed])
+          {s-exp-synced :state} (actions/plan-action s-exp [:sheet/settings-sync-succeeded {:row-count 4 :settings (:sheet-settings s-exp)}])
+          ;; Reconnecting with dirty settings flushes :effect/sync-settings
+          {s-off-col :state} (actions/plan-action (assoc s-exp-synced :offline? true) [:ui/toggle-habits-panel-collapsed])
+          {_s-reconn :state eff-reconn :effects} (actions/plan-action s-off-col [:system/set-online true])
+          ;; Loading sheet settings restores expanded state
+          {s-restored :state} (actions/plan-action s0 [:sheet/loaded {:spreadsheet-id "sheet-1"
+                                                                      :sheet-title "Entries"
+                                                                      :entries []
+                                                                      :settings {"habits_panel_collapsed" {:value "false" :updated-at "2026-12-18T12:00:00Z"}}}])
+          {s1 :state} (actions/plan-action s-exp [:habit/open-composer])
+          {s1b :state} (actions/plan-action s1 [:habit/composer-update-timing "before"])
+          {s2 :state} (actions/plan-action s1b [:habit/composer-update-trigger "pour coffee"])
+          {s3 :state} (actions/plan-action s2 [:habit/composer-update-action 0 "drink water"])
+          {s4 :state} (actions/plan-action s3 [:habit/composer-add-action])
+          {s5 :state} (actions/plan-action s4 [:habit/composer-update-action 1 "review tasks"])
+          {s6 :state eff6 :effects} (actions/plan-action s5 [:habit/composer-submit])
+          h-id (:id (first (:habits s6)))
+          {s6b :state eff6b :effects} (actions/plan-action s6 [:habit/update-timing h-id "after"])
+          {s7 :state eff7 :effects} (actions/plan-action s6b [:habit/delete h-id])
+          {s8 :state} (actions/plan-action s7 [:ui/undo-delete-habit])
+          ;; Allowed when offline/expired; blocked only when signed out
+          offline-state (assoc s6b :offline? true)
+          signed-out (assoc s6b :auth-status :signed-out)]
+      (is (true? (:habits-panel-collapsed? s0)))
+      (is (false? (:habits-panel-collapsed? s-exp)))
+      (is (true? (:settings-dirty? s-exp)))
+      (is (false? (:settings-dirty? s-exp-synced)))
+      (is (true? (:settings-dirty? s-off-col)))
+      (is (some #(= [:effect/sync-settings] %) eff-reconn))
+      (is (false? (:habits-panel-collapsed? s-restored)))
+      (is (= "false" (get-in (:sheet-settings s-exp) ["habits_panel_collapsed" :value])))
+      (is (some #(= [:effect/sync-settings] %) eff-exp))
+      (is (= 1 (count (:habits s6))))
+      (is (= "before" (:timing (first (:habits s6)))))
+      (is (= "pour coffee" (:trigger (first (:habits s6)))))
+      (is (= ["drink water" "review tasks"] (:actions (first (:habits s6)))))
+      (is (some #(= [:effect/sync-habits {:immediate? true}] %) eff6))
+      (is (= "after" (:timing (first (:habits s6b)))))
+      (is (some #(= [:effect/sync-habits {:immediate? true}] %) eff6b))
+      (is (empty? (:habits s7)))
+      (is (some #(= [:effect/sync-habits {:immediate? true}] %) eff7))
+      (is (= 1 (count (:habits s8))))
+      (is (some? (:habit-composer (:state (actions/plan-action offline-state [:habit/open-composer])))))
+      (is (= signed-out (:state (actions/plan-action signed-out [:habit/open-composer])))))))

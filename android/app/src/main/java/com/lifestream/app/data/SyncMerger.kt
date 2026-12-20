@@ -170,4 +170,65 @@ object SyncMerger {
         }
         return Idea.sortIdeas(merged)
     }
+
+    private data class HabitSig(
+        val timing: String,
+        val trigger: String,
+        val actions: List<String>,
+        val order: Double
+    )
+
+    private fun habitSig(h: HabitStack): HabitSig = HabitSig(
+        timing = HabitStack.normalizeTiming(h.timing),
+        trigger = h.trigger,
+        actions = h.actions.map { it.trim() }.filter { it.isNotEmpty() },
+        order = h.order
+    )
+
+    fun sameHabitContent(a: HabitStack?, b: HabitStack?): Boolean =
+        a != null && b != null && habitSig(a) == habitSig(b)
+
+    fun sameHabitListContent(a: List<HabitStack>, b: List<HabitStack>): Boolean {
+        val sa = HabitStack.sortHabits(a)
+        val sb = HabitStack.sortHabits(b)
+        if (sa.size != sb.size) return false
+        return sa.indices.all { i -> sa[i].id == sb[i].id && sameHabitContent(sa[i], sb[i]) }
+    }
+
+    fun mergeHabits(
+        base: List<HabitStack>?,
+        local: List<HabitStack>,
+        remote: List<HabitStack>
+    ): List<HabitStack> {
+        val baseById = base.orEmpty().associateBy { it.id }
+        val localById = local.associateBy { it.id }
+        val remoteById = remote.associateBy { it.id }
+        val allIds = LinkedHashSet<String>().apply {
+            addAll(localById.keys)
+            addAll(remoteById.keys)
+        }
+
+        val merged = ArrayList<HabitStack>(allIds.size)
+        for (id in allIds) {
+            val b = baseById[id]
+            val l = localById[id]
+            val r = remoteById[id]
+            val chosen: HabitStack? = when {
+                l != null && r != null -> when {
+                    sameHabitContent(l, r) ->
+                        if (newerTimestamp(l.updatedAt, r.updatedAt)) l else r
+                    b != null && sameHabitContent(l, b) -> r
+                    b != null && sameHabitContent(r, b) -> l
+                    else -> if (newerTimestamp(l.updatedAt, r.updatedAt)) l else r
+                }
+                l != null -> if (b != null && sameHabitContent(l, b)) null else l
+                r != null -> if (b != null && sameHabitContent(r, b)) null else r
+                else -> null
+            }
+            if (chosen != null) {
+                merged.add(chosen)
+            }
+        }
+        return HabitStack.sortHabits(merged)
+    }
 }

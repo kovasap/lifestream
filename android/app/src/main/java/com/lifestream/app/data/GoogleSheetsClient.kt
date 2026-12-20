@@ -24,6 +24,9 @@ data class LoadedSheet(
     val ideasSheetTitle: String = "Aspirational",
     val ideas: List<Idea> = emptyList(),
     val ideasRowCount: Int = 1,
+    val habitsSheetTitle: String = "Habit Stacks",
+    val habits: List<HabitStack> = emptyList(),
+    val habitsRowCount: Int = 1,
     val settingsSheetTitle: String = "Settings",
     val settings: Map<String, Pair<String, String>> = emptyMap(),
     val settingsRowCount: Int = 1,
@@ -41,6 +44,8 @@ object GoogleSheetsClient {
     private const val LAST_COL = "L"
     private const val DEFAULT_IDEAS_SHEET_TITLE = "Aspirational"
     private const val IDEAS_LAST_COL = "G"
+    private const val DEFAULT_HABITS_SHEET_TITLE = "Habit Stacks"
+    private const val HABITS_LAST_COL = "G"
     private const val DEFAULT_SETTINGS_SHEET_TITLE = "Settings"
     private const val SETTINGS_LAST_COL = "C"
     private val SETTINGS_HEADERS = listOf("key", "value", "updated_at")
@@ -543,6 +548,178 @@ object GoogleSheetsClient {
         return Triple(title, Idea.rowsToIdeas(rows), rows.size)
     }
 
+    private fun applyHabitsStyling(accessToken: String, spreadsheetId: String, sheetId: Int?) {
+        if (sheetId == null) return
+        val requests = JSONArray()
+        requests.put(
+            JSONObject().put(
+                "updateSheetProperties",
+                JSONObject()
+                    .put(
+                        "properties",
+                        JSONObject()
+                            .put("sheetId", sheetId)
+                            .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+                    )
+                    .put("fields", "gridProperties.frozenRowCount")
+            )
+        )
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 0, 1, 0, 7))
+                    .put(
+                        "cell",
+                        JSONObject().put(
+                            "userEnteredFormat",
+                            JSONObject()
+                                .put("backgroundColor", JSONObject().put("red", 0.937).put("green", 0.976).put("blue", 0.969))
+                                .put(
+                                    "textFormat",
+                                    JSONObject()
+                                        .put("bold", true)
+                                        .put("fontSize", 10)
+                                        .put("foregroundColor", JSONObject().put("red", 0.11).put("green", 0.098).put("blue", 0.09))
+                                )
+                                .put("verticalAlignment", "MIDDLE")
+                        )
+                    )
+                    .put("fields", "userEnteredFormat(backgroundColor,textFormat,verticalAlignment)")
+            )
+        )
+        requests.put(
+            JSONObject().put(
+                "repeatCell",
+                JSONObject()
+                    .put("range", gridRange(sheetId, 1, null, 0, 2))
+                    .put("cell", JSONObject().put("userEnteredFormat", JSONObject().put("wrapStrategy", "WRAP")))
+                    .put("fields", "userEnteredFormat.wrapStrategy")
+            )
+        )
+        listOf(260, 420, 70, 180, 165, 165, 85).forEachIndexed { idx, px -> requests.put(colWidthReq(sheetId, idx, px)) }
+        try {
+            val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}:batchUpdate"
+            requestJson(accessToken, url, "POST", JSONObject().put("requests", requests))
+        } catch (_: Exception) {
+            // Best-effort styling
+        }
+    }
+
+    private fun writeHabitsHeaderRow(accessToken: String, spreadsheetId: String, sheetTitle: String) {
+        val rng = a1Range(sheetTitle, "A1:${HABITS_LAST_COL}1")
+        val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
+            "/values/${enc(rng)}?valueInputOption=RAW"
+        val body = JSONObject().apply {
+            put("range", rng)
+            put("majorDimension", "ROWS")
+            put("values", rowsToJsonArray(listOf(HabitStack.SHEET_HEADERS)))
+        }
+        requestJson(accessToken, url, "PUT", body)
+    }
+
+    private fun addHabitsSheet(accessToken: String, spreadsheetId: String): Triple<String, List<HabitStack>, Int> {
+        val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}:batchUpdate"
+        val req = JSONObject().put(
+            "addSheet",
+            JSONObject().put(
+                "properties",
+                JSONObject()
+                    .put("title", DEFAULT_HABITS_SHEET_TITLE)
+                    .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+            )
+        )
+        val res = requestJson(accessToken, url, "POST", JSONObject().put("requests", JSONArray().put(req)))
+        val props = res.optJSONArray("replies")?.optJSONObject(0)?.optJSONObject("addSheet")?.optJSONObject("properties")
+        val title = props?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_HABITS_SHEET_TITLE
+        val sheetId = if (props != null && props.has("sheetId")) props.optInt("sheetId") else null
+        writeHabitsHeaderRow(accessToken, spreadsheetId, title)
+        applyHabitsStyling(accessToken, spreadsheetId, sheetId)
+        return Triple(title, emptyList(), 1)
+    }
+
+    private fun loadHabitsTab(
+        accessToken: String,
+        spreadsheetId: String,
+        sheets: JSONArray?
+    ): Triple<String, List<HabitStack>, Int> {
+        var habitsProps: JSONObject? = null
+        if (sheets != null) {
+            for (i in 0 until sheets.length()) {
+                val p = sheets.optJSONObject(i)?.optJSONObject("properties")
+                if (p?.optString("title")?.equals(DEFAULT_HABITS_SHEET_TITLE, ignoreCase = true) == true) {
+                    habitsProps = p
+                    break
+                }
+            }
+        }
+        if (habitsProps == null) {
+            return addHabitsSheet(accessToken, spreadsheetId)
+        }
+        val title = habitsProps.optString("title").takeIf { it.isNotBlank() } ?: DEFAULT_HABITS_SHEET_TITLE
+        val sheetId = if (habitsProps.has("sheetId")) habitsProps.optInt("sheetId") else null
+        val rng = a1Range(title, "A1:$HABITS_LAST_COL")
+        val valsUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(rng)}"
+        val valJson = requestJson(accessToken, valsUrl)
+        val rows = jsonArrayToRows(valJson.optJSONArray("values"))
+        if (rows.isEmpty()) {
+            writeHabitsHeaderRow(accessToken, spreadsheetId, title)
+            applyHabitsStyling(accessToken, spreadsheetId, sheetId)
+            return Triple(title, emptyList(), 1)
+        }
+        return Triple(title, HabitStack.rowsToHabits(rows), rows.size)
+    }
+
+    fun fetchHabits(
+        accessToken: String,
+        spreadsheetId: String,
+        habitsSheetTitle: String
+    ): Pair<List<HabitStack>, Int> {
+        val title = habitsSheetTitle.ifBlank { DEFAULT_HABITS_SHEET_TITLE }
+        val rng = a1Range(title, "A1:$HABITS_LAST_COL")
+        val valsUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(rng)}"
+        val valJson = requestJson(accessToken, valsUrl)
+        val rows = jsonArrayToRows(valJson.optJSONArray("values"))
+        return HabitStack.rowsToHabits(rows) to maxOf(1, rows.size)
+    }
+
+    fun saveHabits(
+        accessToken: String,
+        spreadsheetId: String,
+        habitsSheetTitle: String,
+        habits: List<HabitStack>,
+        prevRowCount: Int
+    ): Int {
+        val title = habitsSheetTitle.ifBlank { DEFAULT_HABITS_SHEET_TITLE }
+        val rows = HabitStack.habitsToRows(habits)
+        val newCount = rows.size
+        val writeRng = a1Range(title, "A1:${HABITS_LAST_COL}$newCount")
+        val writeUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
+            "/values/${enc(writeRng)}?valueInputOption=USER_ENTERED"
+        val body = JSONObject().apply {
+            put("range", writeRng)
+            put("majorDimension", "ROWS")
+            put("values", rowsToJsonArray(rows, escapeUserEntered = true, escapeCols = setOf(0, 1)))
+        }
+        try {
+            requestJson(accessToken, writeUrl, "PUT", body)
+        } catch (e: GoogleApiException) {
+            if (e.statusCode == 400) {
+                addHabitsSheet(accessToken, spreadsheetId)
+                requestJson(accessToken, writeUrl, "PUT", body)
+            } else {
+                throw e
+            }
+        }
+        if (prevRowCount > newCount) {
+            val clearRng = a1Range(title, "A${newCount + 1}:${HABITS_LAST_COL}$prevRowCount")
+            val clearUrl = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}" +
+                "/values/${enc(clearRng)}:clear"
+            requestJson(accessToken, clearUrl, "POST", JSONObject())
+        }
+        return newCount
+    }
+
     private fun parseSettingsRows(rows: List<List<String>>): Map<String, Pair<String, String>> {
         if (rows.isEmpty()) return emptyMap()
         val first = rows.first().map { it.trim().lowercase() }
@@ -770,6 +947,14 @@ object GoogleSheetsClient {
                         JSONObject().put(
                             "properties",
                             JSONObject()
+                                .put("title", DEFAULT_HABITS_SHEET_TITLE)
+                                .put("gridProperties", JSONObject().put("frozenRowCount", 1))
+                        )
+                    )
+                    .put(
+                        JSONObject().put(
+                            "properties",
+                            JSONObject()
                                 .put("title", DEFAULT_SETTINGS_SHEET_TITLE)
                                 .put("gridProperties", JSONObject().put("frozenRowCount", 1))
                         )
@@ -784,13 +969,18 @@ object GoogleSheetsClient {
         val ideasProps = created.optJSONArray("sheets")?.optJSONObject(1)?.optJSONObject("properties")
         val ideasTitle = ideasProps?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_IDEAS_SHEET_TITLE
         val ideasSheetId = if (ideasProps != null && ideasProps.has("sheetId")) ideasProps.optInt("sheetId") else null
-        val settingsProps = created.optJSONArray("sheets")?.optJSONObject(2)?.optJSONObject("properties")
+        val habitsProps = created.optJSONArray("sheets")?.optJSONObject(2)?.optJSONObject("properties")
+        val habitsTitle = habitsProps?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_HABITS_SHEET_TITLE
+        val habitsSheetId = if (habitsProps != null && habitsProps.has("sheetId")) habitsProps.optInt("sheetId") else null
+        val settingsProps = created.optJSONArray("sheets")?.optJSONObject(3)?.optJSONObject("properties")
         val settingsTitle = settingsProps?.optString("title")?.takeIf { it.isNotBlank() } ?: DEFAULT_SETTINGS_SHEET_TITLE
         val settingsSheetId = if (settingsProps != null && settingsProps.has("sheetId")) settingsProps.optInt("sheetId") else null
         writeHeaderRow(accessToken, sid, title)
         applySheetStyling(accessToken, sid, sheetId)
         writeIdeasHeaderRow(accessToken, sid, ideasTitle)
         applyIdeasStyling(accessToken, sid, ideasSheetId)
+        writeHabitsHeaderRow(accessToken, sid, habitsTitle)
+        applyHabitsStyling(accessToken, sid, habitsSheetId)
         writeSettingsHeaderRow(accessToken, sid, settingsTitle)
         applySettingsStyling(accessToken, sid, settingsSheetId)
         return LoadedSheet(
@@ -801,6 +991,9 @@ object GoogleSheetsClient {
             ideasSheetTitle = ideasTitle,
             ideas = emptyList(),
             ideasRowCount = 1,
+            habitsSheetTitle = habitsTitle,
+            habits = emptyList(),
+            habitsRowCount = 1,
             settingsSheetTitle = settingsTitle,
             settings = emptyMap(),
             settingsRowCount = 1,
@@ -835,6 +1028,12 @@ object GoogleSheetsClient {
             Triple(DEFAULT_IDEAS_SHEET_TITLE, emptyList(), 1)
         }
 
+        val (habitsTitle, habitsList, habitsRc) = try {
+            loadHabitsTab(accessToken, spreadsheetId, sheets)
+        } catch (_: Exception) {
+            Triple(DEFAULT_HABITS_SHEET_TITLE, emptyList(), 1)
+        }
+
         val (settingsTitle, settingsMap, settingsRc) = try {
             loadSettingsTab(accessToken, spreadsheetId, sheets)
         } catch (_: Exception) {
@@ -856,6 +1055,9 @@ object GoogleSheetsClient {
                 ideasSheetTitle = ideasTitle,
                 ideas = ideasList,
                 ideasRowCount = ideasRc,
+                habitsSheetTitle = habitsTitle,
+                habits = habitsList,
+                habitsRowCount = habitsRc,
                 settingsSheetTitle = settingsTitle,
                 settings = settingsMap,
                 settingsRowCount = settingsRc,
@@ -879,6 +1081,9 @@ object GoogleSheetsClient {
             ideasSheetTitle = ideasTitle,
             ideas = ideasList,
             ideasRowCount = ideasRc,
+            habitsSheetTitle = habitsTitle,
+            habits = habitsList,
+            habitsRowCount = habitsRc,
             settingsSheetTitle = settingsTitle,
             settings = settingsMap,
             settingsRowCount = settingsRc,

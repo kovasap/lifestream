@@ -290,9 +290,10 @@
                           :entries [(model/make-entry {:id "r1" :type :event :date "2026-12-14" :recurrence "daily" :text "Sync"})])
         ev-tree (ui/root-view ev-editing)]
     (is (= 1 (count (find-nodes ro-tree #(= :div.read-only-banner (first %))))))
-    (is (every? #(true? (:disabled (node-attrs %)))
+    ;; Editing remains enabled when disconnected (changes queue locally and merge on reconnect)
+    (is (every? #(not (:disabled (node-attrs %)))
                 (find-nodes ro-tree #(= :input.task-checkbox (first %)))))
-    (is (= 0 (count (find-nodes ro-tree #(= :div.day-quick-add (first %))))))
+    (is (= 1 (count (find-nodes ro-tree #(= :div.day-quick-add (first %))))))
     ;; Recurring task shows "Complete & stop future" button; recurring event does not
     (is (= 1 (count (find-nodes rec-tree #(= :button.btn.btn-secondary.btn-sm.btn-end-series (first %))))))
     (is (= 0 (count (find-nodes ev-tree #(= :button.btn.btn-secondary.btn-sm.btn-end-series (first %))))))))
@@ -342,3 +343,36 @@
     (is (= 1 (count sizers)))
     (is (= 2 (count actions-nodes)))
     (is (= "is-hidden-while-editing" (:class (node-attrs (first actions-nodes)))))))
+
+(deftest habit-stack-panel-collapsed-default-and-sentence-rendering-test
+  (let [h (model/make-habit {:id "h1" :timing "before" :trigger "pour coffee" :actions ["drink water" "stretch"] :order 0})
+        base (assoc (actions/initial-state {:today "2026-12-18"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0
+                    :habits [h])
+        default-tree (ui/root-view base)
+        expanded-tree (ui/root-view (assoc base :habits-panel-collapsed? false))
+        editing-tree (ui/root-view (assoc base :habits-panel-collapsed? false :editing-habit-id "h1"))
+        composer-tree (ui/root-view (assoc base :habits-panel-collapsed? false :habits [] :habit-composer {:timing "after" :trigger "" :actions [""]}))
+        empty-tree (ui/root-view (assoc base :habits-panel-collapsed? false :habits []))
+        both-col-tree (ui/root-view (assoc base :ideas-panel-collapsed? true :habits-panel-collapsed? true))
+        phrases (map last (find-nodes expanded-tree #(= :span.habit-phrase (first %))))]
+    ;; Collapsed by default as bottom bar inside .side-panels-column
+    (is (= 1 (count (find-nodes default-tree #(= :div.side-panels-column (first %))))))
+    (is (= 1 (count (find-nodes default-tree #(= :div.habits-collapsed-bar (first %))))))
+    (is (= 0 (count (find-nodes default-tree #(= :div.habit-card (first %))))))
+    ;; Expanded shows "Before I <trigger>, I should <step>, <step>"
+    (is (= 1 (count (find-nodes expanded-tree #(= :div.habit-card (first %))))))
+    (is (= ["Before I " ", I should "] (vec phrases)))
+    (is (= 1 (count (find-nodes expanded-tree #(= :span.habit-blank.habit-trigger (first %))))))
+    (is (= 2 (count (find-nodes expanded-tree #(= :span.habit-blank.habit-step (first %))))))
+    ;; Editing and composer both render the After/Before dropdown
+    (is (= 1 (count (find-nodes editing-tree #(= :select.meta-select.habit-timing-select (first %))))))
+    (is (= 1 (count (find-nodes composer-tree #(= :select.meta-select.habit-timing-select (first %))))))
+    ;; No "Chain habits together" empty helper text below
+    (is (= 0 (count (find-nodes empty-tree #(= :div.habits-empty (first %))))))
+    (is (= 0 (count (find-nodes composer-tree #(= :div.habits-empty (first %))))))
+    ;; When both Aspirational and Habit Stack are collapsed, renders vertical rail
+    (is (= 1 (count (find-nodes both-col-tree #(= :div.habits-collapsed-rail (first %))))))))

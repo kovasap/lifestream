@@ -73,11 +73,41 @@
 (defn save-ideas! [ideas]
   (call-native! "saveIdeas" (ideas->json ideas)))
 
-(defn save-settings! [{:keys [ideas-panel-position ideas-panel-collapsed?]}]
+(defn habits->json [habits]
+  (.stringify
+   js/JSON
+   (clj->js
+    (mapv (fn [h]
+            {"id" (:id h)
+             "timing" (model/normalize-habit-timing (:timing h))
+             "trigger" (or (:trigger h) "")
+             "actions" (vec (or (:actions h) [""]))
+             "order" (or (:order h) 0.0)
+             "createdAt" (or (:created-at h) "")
+             "updatedAt" (or (:updated-at h) "")})
+          habits))))
+
+(defn save-habits! [habits]
+  (call-native! "saveHabits" (habits->json habits)))
+
+(defn save-settings! [{:keys [ideas-panel-position ideas-panel-collapsed? habits-panel-collapsed?]}]
   (call-native! "saveSettings"
                 (.stringify js/JSON
                             (clj->js {"ideasPanelPosition" (name (model/normalize-ideas-panel-position ideas-panel-position))
-                                      "ideasPanelCollapsed" (boolean ideas-panel-collapsed?)}))))
+                                      "ideasPanelCollapsed" (boolean ideas-panel-collapsed?)
+                                      "habitsPanelCollapsed" (if (some? habits-panel-collapsed?)
+                                                               (boolean habits-panel-collapsed?)
+                                                               true)}))))
+
+(defn- json-habit->habit [m]
+  (model/make-habit
+   {:id (get m "id")
+    :timing (get m "timing")
+    :trigger (get m "trigger")
+    :actions (get m "actions")
+    :order (get m "order")
+    :created-at (get m "createdAt")
+    :updated-at (get m "updatedAt")}))
 
 (defn- json-idea->idea [m]
   (model/make-idea
@@ -120,6 +150,8 @@
                                   (mapv json-entry->entry es))
                         ideas (when-let [is (get raw "ideas")]
                                 (mapv json-idea->idea is))
+                        habits (when-let [hs (get raw "habits")]
+                                 (mapv json-habit->habit hs))
                         payload (cond-> {}
                                   (contains? raw "storageMode")
                                   (assoc :storage-mode (parse-kw (get raw "storageMode")))
@@ -129,18 +161,28 @@
                                   (assoc :entries entries)
                                   (some? ideas)
                                   (assoc :ideas ideas)
+                                  (some? habits)
+                                  (assoc :habits habits)
                                   (contains? raw "spreadsheetId")
                                   (assoc :spreadsheet-id (get raw "spreadsheetId"))
                                   (contains? raw "sheetTitle")
                                   (assoc :sheet-title (get raw "sheetTitle"))
                                   (contains? raw "ideasSheetTitle")
                                   (assoc :ideas-sheet-title (get raw "ideasSheetTitle"))
+                                  (contains? raw "habitsSheetTitle")
+                                  (assoc :habits-sheet-title (get raw "habitsSheetTitle"))
                                   (contains? raw "settingsSheetTitle")
                                   (assoc :settings-sheet-title (get raw "settingsSheetTitle"))
                                   (contains? raw "ideasPanelPosition")
                                   (assoc :ideas-panel-position (model/normalize-ideas-panel-position (get raw "ideasPanelPosition")))
                                   (contains? raw "ideasPanelCollapsed")
                                   (assoc :ideas-panel-collapsed? (boolean (get raw "ideasPanelCollapsed")))
+                                  (contains? raw "habitsPanelCollapsed")
+                                  (assoc :habits-panel-collapsed? (boolean (get raw "habitsPanelCollapsed")))
+                                  (contains? raw "offline")
+                                  (assoc :offline? (boolean (get raw "offline")))
+                                  (contains? raw "pendingSync")
+                                  (assoc :pending-sync? (boolean (get raw "pendingSync")))
                                   (contains? raw "syncStatus")
                                   (assoc :sync-status (parse-kw (get raw "syncStatus")))
                                   (contains? raw "syncError")

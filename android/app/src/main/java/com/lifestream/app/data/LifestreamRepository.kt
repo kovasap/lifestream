@@ -2,6 +2,8 @@ package com.lifestream.app.data
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.lifestream.app.notifications.NotificationReceiver
 import com.lifestream.app.notifications.NotificationScheduler
 import com.lifestream.app.notifications.SyncWorker
@@ -53,6 +55,14 @@ class LifestreamRepository(private val appContext: Context) {
         get() = prefs.getInt(KEY_IDEAS_ROW_COUNT, 1)
         set(value) = prefs.edit().putInt(KEY_IDEAS_ROW_COUNT, value).apply()
 
+    var habitsSheetTitle: String
+        get() = prefs.getString(KEY_HABITS_SHEET_TITLE, "Habit Stacks") ?: "Habit Stacks"
+        set(value) = prefs.edit().putString(KEY_HABITS_SHEET_TITLE, value).apply()
+
+    var habitsRowCount: Int
+        get() = prefs.getInt(KEY_HABITS_ROW_COUNT, 1)
+        set(value) = prefs.edit().putInt(KEY_HABITS_ROW_COUNT, value).apply()
+
     var settingsSheetTitle: String
         get() = prefs.getString(KEY_SETTINGS_SHEET_TITLE, "Settings") ?: "Settings"
         set(value) = prefs.edit().putString(KEY_SETTINGS_SHEET_TITLE, value).apply()
@@ -69,6 +79,10 @@ class LifestreamRepository(private val appContext: Context) {
         get() = prefs.getBoolean(KEY_IDEAS_PANEL_COLLAPSED, false)
         set(value) = prefs.edit().putBoolean(KEY_IDEAS_PANEL_COLLAPSED, value).apply()
 
+    var habitsPanelCollapsed: Boolean
+        get() = prefs.getBoolean(KEY_HABITS_PANEL_COLLAPSED, true)
+        set(value) = prefs.edit().putBoolean(KEY_HABITS_PANEL_COLLAPSED, value).apply()
+
     var lastSyncMillis: Long
         get() = prefs.getLong(KEY_LAST_SYNC_MILLIS, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SYNC_MILLIS, value).apply()
@@ -81,7 +95,28 @@ class LifestreamRepository(private val appContext: Context) {
         get() = prefs.getBoolean(KEY_IDEAS_DIRTY, false)
         set(value) = prefs.edit().putBoolean(KEY_IDEAS_DIRTY, value).apply()
 
-    fun hasPendingLocalChanges(): Boolean = entriesDirty || ideasDirty
+    var habitsDirty: Boolean
+        get() = prefs.getBoolean(KEY_HABITS_DIRTY, false)
+        set(value) = prefs.edit().putBoolean(KEY_HABITS_DIRTY, value).apply()
+
+    var settingsDirty: Boolean
+        get() = prefs.getBoolean(KEY_SETTINGS_DIRTY, false)
+        set(value) = prefs.edit().putBoolean(KEY_SETTINGS_DIRTY, value).apply()
+
+    fun hasPendingLocalChanges(): Boolean =
+        entriesDirty || ideasDirty || habitsDirty || settingsDirty
+
+    fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
 
     var hideCompleted: Boolean
         get() = prefs.getBoolean(KEY_HIDE_COMPLETED, false)
@@ -195,13 +230,55 @@ class LifestreamRepository(private val appContext: Context) {
         }
     }
 
+    fun loadCachedHabits(): List<HabitStack> {
+        return try {
+            HabitStack.listFromJson(prefs.getString(KEY_HABITS_JSON, null))
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun loadSyncedHabits(): List<HabitStack>? {
+        val raw = prefs.getString(KEY_SYNCED_HABITS_JSON, null) ?: return null
+        return try {
+            HabitStack.listFromJson(raw)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun saveSyncedHabits(habits: List<HabitStack>) {
+        val sorted = HabitStack.sortHabits(habits)
+        prefs.edit().putString(KEY_SYNCED_HABITS_JSON, HabitStack.listToJson(sorted)).apply()
+    }
+
+    fun saveCachedHabits(
+        habits: List<HabitStack>,
+        markDirty: Boolean = false,
+        broadcast: Boolean = true
+    ) {
+        val sorted = HabitStack.sortHabits(habits)
+        prefs.edit().apply {
+            putString(KEY_HABITS_JSON, HabitStack.listToJson(sorted))
+            if (markDirty) putBoolean(KEY_HABITS_DIRTY, true)
+        }.apply()
+        if (broadcast) {
+            broadcastEntriesUpdated()
+        }
+    }
+
     fun enterDemoMode(): List<Entry> {
         storageMode = "demo"
         val existing = loadCachedEntries()
         val entries = if (existing.isEmpty()) Entry.sampleDemoEntries() else existing
         val existingIdeas = loadCachedIdeas()
         val ideas = if (existingIdeas.isEmpty()) Idea.sampleDemoIdeas() else existingIdeas
-        prefs.edit().putString(KEY_IDEAS_JSON, Idea.listToJson(Idea.sortIdeas(ideas))).apply()
+        val existingHabits = loadCachedHabits()
+        val habits = if (existingHabits.isEmpty()) HabitStack.sampleDemoHabits() else existingHabits
+        prefs.edit()
+            .putString(KEY_IDEAS_JSON, Idea.listToJson(Idea.sortIdeas(ideas)))
+            .putString(KEY_HABITS_JSON, HabitStack.listToJson(HabitStack.sortHabits(habits)))
+            .apply()
         AspirationalWidgetProvider.notifyDataChanged(appContext)
         saveCachedEntries(entries)
         return entries
@@ -215,12 +292,18 @@ class LifestreamRepository(private val appContext: Context) {
             .remove(KEY_SHEET_ROW_COUNT)
             .remove(KEY_IDEAS_SHEET_TITLE)
             .remove(KEY_IDEAS_ROW_COUNT)
+            .remove(KEY_HABITS_SHEET_TITLE)
+            .remove(KEY_HABITS_ROW_COUNT)
             .remove(KEY_ENTRIES_JSON)
             .remove(KEY_SYNCED_ENTRIES_JSON)
             .remove(KEY_IDEAS_JSON)
             .remove(KEY_SYNCED_IDEAS_JSON)
+            .remove(KEY_HABITS_JSON)
+            .remove(KEY_SYNCED_HABITS_JSON)
             .remove(KEY_ENTRIES_DIRTY)
             .remove(KEY_IDEAS_DIRTY)
+            .remove(KEY_HABITS_DIRTY)
+            .remove(KEY_SETTINGS_DIRTY)
             .apply()
         LifestreamWidgetProvider.notifyDataChanged(appContext)
         AspirationalWidgetProvider.notifyDataChanged(appContext)
@@ -288,6 +371,7 @@ class LifestreamRepository(private val appContext: Context) {
     private fun loadFromGoogleLocked(accessToken: String, broadcast: Boolean): LoadedSheet {
         val entriesBefore = loadCachedEntries()
         val ideasBefore = loadCachedIdeas()
+        val habitsBefore = loadCachedHabits()
         val loaded = GoogleSheetsClient.loadOrCreateLifestream(accessToken, spreadsheetId)
         storageMode = "google"
         spreadsheetId = loaded.spreadsheetId
@@ -295,15 +379,23 @@ class LifestreamRepository(private val appContext: Context) {
         sheetRowCount = loaded.rowCount
         ideasSheetTitle = loaded.ideasSheetTitle
         ideasRowCount = loaded.ideasRowCount
+        habitsSheetTitle = loaded.habitsSheetTitle
+        habitsRowCount = loaded.habitsRowCount
         settingsSheetTitle = loaded.settingsSheetTitle
         settingsRowCount = loaded.settingsRowCount
-        loaded.settings["ideas_panel_position"]?.first?.let { ideasPanelPosition = it }
+        loaded.settings["ideas_panel_position"]?.first?.let {
+            if (!settingsDirty) ideasPanelPosition = it
+        }
         loaded.settings["ideas_panel_collapsed"]?.first?.let {
-            ideasPanelCollapsed = it.lowercase() in setOf("true", "1", "yes")
+            if (!settingsDirty) ideasPanelCollapsed = it.lowercase() in setOf("true", "1", "yes")
+        }
+        loaded.settings["habits_panel_collapsed"]?.first?.let {
+            if (!settingsDirty) habitsPanelCollapsed = it.lowercase() in setOf("true", "1", "yes")
         }
         lastSyncMillis = System.currentTimeMillis()
         saveSyncedEntries(loaded.entries)
         saveSyncedIdeas(loaded.ideas)
+        saveSyncedHabits(loaded.habits)
 
         // If the user made a local edit while this network pull was in flight, merge instead of clobbering
         val finalIdeas = if (ideasDirty) {
@@ -312,7 +404,16 @@ class LifestreamRepository(private val appContext: Context) {
             ideasDirty = false
             loaded.ideas
         }
-        prefs.edit().putString(KEY_IDEAS_JSON, Idea.listToJson(Idea.sortIdeas(finalIdeas))).apply()
+        val finalHabits = if (habitsDirty) {
+            SyncMerger.mergeHabits(habitsBefore, loadCachedHabits(), loaded.habits)
+        } else {
+            habitsDirty = false
+            loaded.habits
+        }
+        prefs.edit()
+            .putString(KEY_IDEAS_JSON, Idea.listToJson(Idea.sortIdeas(finalIdeas)))
+            .putString(KEY_HABITS_JSON, HabitStack.listToJson(HabitStack.sortHabits(finalHabits)))
+            .apply()
         AspirationalWidgetProvider.notifyDataChanged(appContext)
 
         val finalEntries = if (entriesDirty) {
@@ -322,7 +423,7 @@ class LifestreamRepository(private val appContext: Context) {
             loaded.entries
         }
         saveCachedEntries(finalEntries, markDirty = entriesDirty, broadcast = broadcast)
-        return loaded.copy(entries = finalEntries, ideas = finalIdeas)
+        return loaded.copy(entries = finalEntries, ideas = finalIdeas, habits = finalHabits)
     }
 
     /**
@@ -420,11 +521,62 @@ class LifestreamRepository(private val appContext: Context) {
         }
     }
 
+    private fun syncHabitsLocked(accessToken: String, broadcastIfChanged: Boolean): Boolean {
+        val sid = ensureSpreadsheetMetadata(accessToken)
+        val localAtStart = loadCachedHabits()
+        val base = loadSyncedHabits()
+        val wasDirty = habitsDirty
+
+        val (remoteHabits, remoteRowCount) = try {
+            GoogleSheetsClient.fetchHabits(
+                accessToken = accessToken,
+                spreadsheetId = sid,
+                habitsSheetTitle = habitsSheetTitle
+            )
+        } catch (_: Exception) {
+            emptyList<HabitStack>() to 1
+        }
+        val merged = SyncMerger.mergeHabits(base, localAtStart, remoteHabits)
+        val needsWrite = wasDirty || !SyncMerger.sameHabitListContent(merged, remoteHabits)
+        val finalRowCount = if (needsWrite) {
+            GoogleSheetsClient.saveHabits(
+                accessToken = accessToken,
+                spreadsheetId = sid,
+                habitsSheetTitle = habitsSheetTitle,
+                habits = merged,
+                prevRowCount = maxOf(habitsRowCount, remoteRowCount)
+            )
+        } else {
+            remoteRowCount
+        }
+        habitsRowCount = finalRowCount
+        saveSyncedHabits(merged)
+        lastSyncMillis = System.currentTimeMillis()
+
+        val current = loadCachedHabits()
+        return if (SyncMerger.sameHabitListContent(current, localAtStart)) {
+            habitsDirty = false
+            val changed = !SyncMerger.sameHabitListContent(merged, localAtStart)
+            if (changed) {
+                saveCachedHabits(merged, markDirty = false, broadcast = broadcastIfChanged)
+            }
+            changed
+        } else {
+            val reconciled = SyncMerger.mergeHabits(localAtStart, current, merged)
+            saveCachedHabits(reconciled, markDirty = true, broadcast = broadcastIfChanged)
+            true
+        }
+    }
+
     suspend fun loadFromGoogle(accessToken: String, broadcast: Boolean = true): LoadedSheet =
         syncMutex.withLock {
-            if (spreadsheetId != null && hasPendingLocalChanges()) {
+            val loaded = if (spreadsheetId != null && hasPendingLocalChanges()) {
                 syncEntriesLocked(accessToken, broadcastIfChanged = broadcast)
                 syncIdeasLocked(accessToken, broadcastIfChanged = broadcast)
+                syncHabitsLocked(accessToken, broadcastIfChanged = broadcast)
+                if (settingsDirty) {
+                    syncSettingsLocked(accessToken)
+                }
                 LoadedSheet(
                     spreadsheetId = spreadsheetId ?: "",
                     sheetTitle = sheetTitle,
@@ -433,11 +585,17 @@ class LifestreamRepository(private val appContext: Context) {
                     ideasSheetTitle = ideasSheetTitle,
                     ideas = loadCachedIdeas(),
                     ideasRowCount = ideasRowCount,
+                    habitsSheetTitle = habitsSheetTitle,
+                    habits = loadCachedHabits(),
+                    habitsRowCount = habitsRowCount,
                     created = false
                 )
             } else {
                 loadFromGoogleLocked(accessToken, broadcast = broadcast)
             }
+            LifestreamWidgetProvider.notifyDataChanged(appContext)
+            AspirationalWidgetProvider.notifyDataChanged(appContext)
+            loaded
         }
 
     suspend fun syncEntriesWithGoogle(accessToken: String, broadcastIfChanged: Boolean = false): Boolean =
@@ -450,30 +608,12 @@ class LifestreamRepository(private val appContext: Context) {
             syncIdeasLocked(accessToken, broadcastIfChanged = broadcastIfChanged)
         }
 
-    suspend fun syncAllWithGoogle(accessToken: String, broadcastIfChanged: Boolean = true): Boolean =
+    suspend fun syncHabitsWithGoogle(accessToken: String, broadcastIfChanged: Boolean = false): Boolean =
         syncMutex.withLock {
-            if (spreadsheetId == null || !hasPendingLocalChanges()) {
-                val prevEntries = loadCachedEntries()
-                val prevIdeas = loadCachedIdeas()
-                val loaded = loadFromGoogleLocked(accessToken, broadcast = broadcastIfChanged)
-                !SyncMerger.sameEntryListContent(prevEntries, loaded.entries) ||
-                    !SyncMerger.sameIdeaListContent(prevIdeas, loaded.ideas)
-            } else {
-                val entriesChanged = syncEntriesLocked(accessToken, broadcastIfChanged = false)
-                val ideasChanged = syncIdeasLocked(accessToken, broadcastIfChanged = false)
-                val anyChanged = entriesChanged || ideasChanged
-                if (anyChanged && broadcastIfChanged) {
-                    broadcastEntriesUpdated()
-                }
-                anyChanged
-            }
+            syncHabitsLocked(accessToken, broadcastIfChanged = broadcastIfChanged)
         }
 
-    suspend fun syncSettingsToGoogle(
-        accessToken: String,
-        position: String,
-        collapsed: Boolean
-    ) = syncMutex.withLock {
+    private fun syncSettingsLocked(accessToken: String) {
         val sid = ensureSpreadsheetMetadata(accessToken)
         val now = Instant.now().toString()
         val (remoteSettings, remoteRc) = try {
@@ -482,8 +622,9 @@ class LifestreamRepository(private val appContext: Context) {
             emptyMap<String, Pair<String, String>>() to 1
         }
         val merged = LinkedHashMap(remoteSettings)
-        merged["ideas_panel_position"] = (if (position == "left") "left" else "right") to now
-        merged["ideas_panel_collapsed"] = (if (collapsed) "true" else "false") to now
+        merged["ideas_panel_position"] = ideasPanelPosition to now
+        merged["ideas_panel_collapsed"] = (if (ideasPanelCollapsed) "true" else "false") to now
+        merged["habits_panel_collapsed"] = (if (habitsPanelCollapsed) "true" else "false") to now
         val newRc = GoogleSheetsClient.saveSettings(
             accessToken = accessToken,
             spreadsheetId = sid,
@@ -492,14 +633,60 @@ class LifestreamRepository(private val appContext: Context) {
             prevRowCount = maxOf(settingsRowCount, remoteRc)
         )
         settingsRowCount = newRc
+        settingsDirty = false
+    }
+
+    suspend fun syncAllWithGoogle(accessToken: String, broadcastIfChanged: Boolean = true): Boolean =
+        syncMutex.withLock {
+            val changed = if (spreadsheetId == null || !hasPendingLocalChanges()) {
+                val prevEntries = loadCachedEntries()
+                val prevIdeas = loadCachedIdeas()
+                val prevHabits = loadCachedHabits()
+                val loaded = loadFromGoogleLocked(accessToken, broadcast = broadcastIfChanged)
+                !SyncMerger.sameEntryListContent(prevEntries, loaded.entries) ||
+                    !SyncMerger.sameIdeaListContent(prevIdeas, loaded.ideas) ||
+                    !SyncMerger.sameHabitListContent(prevHabits, loaded.habits)
+            } else {
+                val entriesChanged = syncEntriesLocked(accessToken, broadcastIfChanged = false)
+                val ideasChanged = syncIdeasLocked(accessToken, broadcastIfChanged = false)
+                val habitsChanged = syncHabitsLocked(accessToken, broadcastIfChanged = false)
+                if (settingsDirty) {
+                    syncSettingsLocked(accessToken)
+                }
+                val anyChanged = entriesChanged || ideasChanged || habitsChanged
+                if (anyChanged && broadcastIfChanged) {
+                    broadcastEntriesUpdated()
+                }
+                anyChanged
+            }
+            // Always refresh both home screen widgets after any completed sync
+            LifestreamWidgetProvider.notifyDataChanged(appContext)
+            AspirationalWidgetProvider.notifyDataChanged(appContext)
+            changed
+        }
+
+    suspend fun syncSettingsToGoogle(
+        accessToken: String,
+        position: String,
+        collapsed: Boolean,
+        habitsCollapsed: Boolean
+    ) = syncMutex.withLock {
+        ideasPanelPosition = if (position == "left") "left" else "right"
+        ideasPanelCollapsed = collapsed
+        habitsPanelCollapsed = habitsCollapsed
+        syncSettingsLocked(accessToken)
     }
 
     fun buildBridgeStatusJson(
         syncStatus: String = "synced",
         syncError: String? = null,
-        authError: String? = null
+        authError: String? = null,
+        offlineOverride: Boolean? = null
     ): String {
+        val isOffline = offlineOverride ?: !isNetworkAvailable()
         return JSONObject().apply {
+            put("offline", isOffline)
+            put("pendingSync", hasPendingLocalChanges())
             put("syncStatus", syncStatus)
             put("syncError", syncError ?: JSONObject.NULL)
             put("authError", authError ?: JSONObject.NULL)
@@ -511,25 +698,45 @@ class LifestreamRepository(private val appContext: Context) {
         syncStatus: String = "synced",
         syncError: String? = null,
         authError: String? = null,
-        scrollToToday: Boolean = false
+        scrollToToday: Boolean = false,
+        offlineOverride: Boolean? = null
     ): String {
         val mode = storageMode
         val authStatus = authStatusOverride ?: if (mode != null) "ready" else "signed-out"
         val entries = loadCachedEntries()
         val ideas = loadCachedIdeas()
+        val habits = loadCachedHabits()
+        val isOffline = offlineOverride ?: !isNetworkAvailable()
+        val effSyncStatus = when {
+            syncStatus != "synced" -> syncStatus
+            mode == "google" && (isOffline || hasPendingLocalChanges()) -> "error"
+            else -> syncStatus
+        }
+        val effSyncError = syncError ?: if (mode == "google" && isOffline) {
+            "Offline — edits saved locally."
+        } else if (mode == "google" && hasPendingLocalChanges()) {
+            "Pending sync — will merge automatically."
+        } else {
+            null
+        }
         return JSONObject().apply {
             if (mode != null) put("storageMode", mode)
             put("authStatus", authStatus)
             put("entries", JSONArray(Entry.listToJson(entries)))
             put("ideas", JSONArray(Idea.listToJson(ideas)))
+            put("habits", JSONArray(HabitStack.listToJson(habits)))
             if (spreadsheetId != null) put("spreadsheetId", spreadsheetId)
             put("sheetTitle", sheetTitle)
             put("ideasSheetTitle", ideasSheetTitle)
+            put("habitsSheetTitle", habitsSheetTitle)
             put("settingsSheetTitle", settingsSheetTitle)
             put("ideasPanelPosition", ideasPanelPosition)
             put("ideasPanelCollapsed", ideasPanelCollapsed)
-            put("syncStatus", syncStatus)
-            put("syncError", syncError ?: JSONObject.NULL)
+            put("habitsPanelCollapsed", habitsPanelCollapsed)
+            put("offline", isOffline)
+            put("pendingSync", hasPendingLocalChanges())
+            put("syncStatus", effSyncStatus)
+            put("syncError", effSyncError ?: JSONObject.NULL)
             put("authError", authError ?: JSONObject.NULL)
             if (scrollToToday) put("scrollToToday", true)
         }.toString()
@@ -549,17 +756,24 @@ class LifestreamRepository(private val appContext: Context) {
         private const val KEY_SHEET_ROW_COUNT = "sheet_row_count"
         private const val KEY_IDEAS_SHEET_TITLE = "ideas_sheet_title"
         private const val KEY_IDEAS_ROW_COUNT = "ideas_row_count"
+        private const val KEY_HABITS_SHEET_TITLE = "habits_sheet_title"
+        private const val KEY_HABITS_ROW_COUNT = "habits_row_count"
         private const val KEY_SETTINGS_SHEET_TITLE = "settings_sheet_title"
         private const val KEY_SETTINGS_ROW_COUNT = "settings_row_count"
         private const val KEY_IDEAS_PANEL_POSITION = "ideas_panel_position"
         private const val KEY_IDEAS_PANEL_COLLAPSED = "ideas_panel_collapsed"
+        private const val KEY_HABITS_PANEL_COLLAPSED = "habits_panel_collapsed"
         private const val KEY_LAST_SYNC_MILLIS = "last_sync_millis"
         private const val KEY_ENTRIES_JSON = "entries_json"
         private const val KEY_SYNCED_ENTRIES_JSON = "synced_entries_json"
         private const val KEY_IDEAS_JSON = "ideas_json"
         private const val KEY_SYNCED_IDEAS_JSON = "synced_ideas_json"
+        private const val KEY_HABITS_JSON = "habits_json"
+        private const val KEY_SYNCED_HABITS_JSON = "synced_habits_json"
         private const val KEY_ENTRIES_DIRTY = "entries_dirty"
         private const val KEY_IDEAS_DIRTY = "ideas_dirty"
+        private const val KEY_HABITS_DIRTY = "habits_dirty"
+        private const val KEY_SETTINGS_DIRTY = "settings_dirty"
         private const val KEY_HIDE_COMPLETED = "hide_completed"
         private const val KEY_EVENT_LEAD_MINUTES = "event_lead_minutes"
         private const val KEY_TASK_NOTIFY_HOUR = "task_notify_hour"

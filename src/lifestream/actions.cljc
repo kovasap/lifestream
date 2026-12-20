@@ -6,7 +6,7 @@
 (defn initial-state
   ([] (initial-state {}))
   ([{:keys [today client-id hide-completed? ideas-panel-position ideas-panel-collapsed?
-            android-mode? offline? tag-mru tag-colors]}]
+            habits-panel-collapsed? android-mode? offline? tag-mru tag-colors]}]
    {:today (or today (dates/today-iso))
     :android-mode? (boolean android-mode?)
     :offline? (boolean offline?)
@@ -25,24 +25,31 @@
     :sheet-row-count 1
     :ideas-sheet-title "Aspirational"
     :ideas-row-count 1
+    :habits-sheet-title "Habit Stacks"
+    :habits-row-count 1
     :settings-sheet-title "Settings"
     :settings-row-count 1
     :sheet-settings {}
+    :settings-dirty? false
     :sync-status :idle          ;; :idle | :saving | :synced | :error
     :sync-error nil
     :dirty? false
     :ideas-dirty? false
+    :habits-dirty? false
     ;; Data
     :entries []
     :synced-entries nil
     :ideas []
     :synced-ideas nil
+    :habits []
+    :synced-habits nil
     ;; Feed view & filters
     :window-before 14
     :window-after 14
     :hide-completed? (boolean hide-completed?)
     :ideas-panel-position (model/normalize-ideas-panel-position ideas-panel-position)
     :ideas-panel-collapsed? (boolean ideas-panel-collapsed?)
+    :habits-panel-collapsed? (if (some? habits-panel-collapsed?) (boolean habits-panel-collapsed?) true)
     :active-tags #{}
     :tag-filter-open? false
     :tag-mru (or tag-mru {})
@@ -55,11 +62,14 @@
     :editing-pinned? false
     :editing-idea-id nil
     :editing-idea-pinned? false
+    :editing-habit-id nil
+    :editing-habit-pinned? false
     :open-dropdown nil          ;; nil | :entry-repeat | :entry-tags | :composer-repeat | :composer-tags | :idea-tags | :idea-composer-tags
     :entry-tag-input ""
     :idea-tag-input ""
     :composer nil               ;; nil | {:date :type :time :text :tags :tag-input :recurrence :mode}
     :idea-composer nil          ;; nil | {:text :size :tags :tag-input}
+    :habit-composer nil         ;; nil | {:timing :trigger :actions}
     ;; Drag & drop (cross-day move, within-day reordering, & cross-list Stream <-> Aspirational)
     :dragging-id nil
     :drag-over-id nil
@@ -67,6 +77,8 @@
     :dragging-idea-id nil
     :drag-over-idea-id nil
     :drag-over-ideas-panel? false
+    :dragging-habit-id nil
+    :drag-over-habit-id nil
     ;; Ephemeral animations
     :animating-completed #{}    ;; set of occurrence-keys
     :animating-moved #{}        ;; set of entry ids
@@ -76,6 +88,7 @@
     ;; Undo & notifications
     :last-deleted nil
     :last-deleted-idea nil
+    :last-deleted-habit nil
     :last-ended-series nil
     :last-moved nil
     :last-moved-to-ideas nil
@@ -89,15 +102,20 @@
          :editing-pinned? false
          :editing-idea-id nil
          :editing-idea-pinned? false
+         :editing-habit-id nil
+         :editing-habit-pinned? false
          :composer nil
          :idea-composer nil
+         :habit-composer nil
          :open-dropdown nil
          :dragging-id nil
          :dragging-idea-id nil
+         :dragging-habit-id nil
          :drag-over-id nil
          :drag-over-date nil
          :drag-over-idea-id nil
-         :drag-over-ideas-panel? false))
+         :drag-over-ideas-panel? false
+         :drag-over-habit-id nil))
 
 (def ^:private read-only-blocked-actions
   #{:entry/hover-enter
@@ -154,8 +172,30 @@
     :idea/drop
     :ideas/drag-over-panel
     :ideas/drop-on-panel
+    :habit/open-composer
+    :habit/composer-update-timing
+    :habit/composer-update-trigger
+    :habit/composer-update-action
+    :habit/composer-add-action
+    :habit/composer-remove-action
+    :habit/composer-keydown
+    :habit/composer-submit
+    :habit/hover-enter
+    :habit/select
+    :habit/pin-editor
+    :habit/update-timing
+    :habit/update-trigger
+    :habit/update-action
+    :habit/add-action
+    :habit/remove-action
+    :habit/delete
+    :habit/move-direction
+    :habit/drag-start
+    :habit/drag-over
+    :habit/drop
     :ui/undo-delete
     :ui/undo-delete-idea
+    :ui/undo-delete-habit
     :ui/undo-complete-task
     :ui/undo-end-series
     :ui/undo-move
@@ -176,31 +216,49 @@
       (and (some? (:synced-ideas state))
            (not= (:ideas state) (:synced-ideas state)))))
 
+(defn- unsynced-habits? [state]
+  (or (boolean (:habits-dirty? state))
+      (and (some? (:synced-habits state))
+           (not= (:habits state) (:synced-habits state)))))
+
 (defn- flush-dirty-effects [state]
   (cond-> []
     (:dirty? state) (conj [:effect/sync-entries {:immediate? true}])
-    (:ideas-dirty? state) (conj [:effect/sync-ideas {:immediate? true}])))
+    (:ideas-dirty? state) (conj [:effect/sync-ideas {:immediate? true}])
+    (:habits-dirty? state) (conj [:effect/sync-habits {:immediate? true}])))
 
-(defn- apply-ideas-panel-pref [state {:keys [position collapsed?]} now]
+(defn- apply-panel-pref [state {:keys [position ideas-collapsed? habits-collapsed?]} now]
   (let [next-pos (if (some? position)
                    (model/normalize-ideas-panel-position position)
                    (:ideas-panel-position state))
-        next-col (if (some? collapsed?)
-                   (boolean collapsed?)
-                   (boolean (:ideas-panel-collapsed? state)))
-        next-settings (cond-> (or (:sheet-settings state) {})
-                        (some? position)
+        next-ideas-col (if (some? ideas-collapsed?)
+                         (boolean ideas-collapsed?)
+                         (boolean (:ideas-panel-collapsed? state)))
+        next-habits-col (if (some? habits-collapsed?)
+                          (boolean habits-collapsed?)
+                          (boolean (:habits-panel-collapsed? state)))
+        existing-settings (or (:sheet-settings state) {})
+        next-settings (cond-> existing-settings
+                        (or (some? position) (not (contains? existing-settings "ideas_panel_position")))
                         (assoc "ideas_panel_position" {:value (name next-pos) :updated-at now})
-                        (some? collapsed?)
-                        (assoc "ideas_panel_collapsed" {:value (if next-col "true" "false") :updated-at now}))
-        can-sync-sheet? (and (= (:storage-mode state) :google)
+                        (or (some? ideas-collapsed?) (not (contains? existing-settings "ideas_panel_collapsed")))
+                        (assoc "ideas_panel_collapsed" {:value (if next-ideas-col "true" "false") :updated-at now})
+                        (or (some? habits-collapsed?) (not (contains? existing-settings "habits_panel_collapsed")))
+                        (assoc "habits_panel_collapsed" {:value (if next-habits-col "true" "false") :updated-at now}))
+        google-mode? (= (:storage-mode state) :google)
+        can-sync-sheet? (and google-mode?
                              (not (model/read-only? state)))]
     {:state (assoc state
                    :ideas-panel-position next-pos
-                   :ideas-panel-collapsed? next-col
-                   :sheet-settings next-settings)
+                   :ideas-panel-collapsed? next-ideas-col
+                   :habits-panel-collapsed? next-habits-col
+                   :sheet-settings next-settings
+                   :settings-dirty? (if google-mode? true (:settings-dirty? state)))
      :effects (cond-> [[:effect/save-prefs {:ideas-panel-position next-pos
-                                            :ideas-panel-collapsed? next-col}]]
+                                            :ideas-panel-collapsed? next-ideas-col
+                                            :habits-panel-collapsed? next-habits-col}]]
+                google-mode? (conj [:effect/save-session {:sheet-settings next-settings
+                                                          :settings-dirty? true}])
                 can-sync-sheet? (conj [:effect/sync-settings]))}))
 
 (defn- bump-tag-mru [state tag now]
@@ -665,6 +723,592 @@
 
     {:state state :effects []}))
 
+(defn- plan-habit-action [state action-type args now]
+  (case action-type
+    :habit/open-composer
+    (let [was-collapsed? (boolean (:habits-panel-collapsed? state))
+          {s-pref :state pref-effects :effects} (if was-collapsed?
+                                                  (apply-panel-pref state {:habits-collapsed? false} now)
+                                                  {:state state :effects []})]
+      {:state (assoc s-pref
+                     :editing-id nil
+                     :editing-occ-key nil
+                     :editing-pinned? false
+                     :editing-idea-id nil
+                     :editing-idea-pinned? false
+                     :editing-habit-id nil
+                     :editing-habit-pinned? false
+                     :composer nil
+                     :idea-composer nil
+                     :tag-filter-open? false
+                     :open-dropdown nil
+                     :habits-panel-collapsed? false
+                     :dirty? false
+                     :ideas-dirty? false
+                     :habits-dirty? false
+                     :habit-composer {:timing "after" :trigger "" :actions [""]})
+       :effects (into (flush-dirty-effects state) pref-effects)})
+
+    :habit/composer-cancel
+    {:state (assoc state :habit-composer nil) :effects []}
+
+    :habit/composer-update-timing
+    (let [[val] args]
+      (if-not (:habit-composer state)
+        {:state state :effects []}
+        {:state (assoc-in state [:habit-composer :timing] (model/normalize-habit-timing val))
+         :effects []}))
+
+    :habit/composer-update-trigger
+    (let [[val] args]
+      (if-not (:habit-composer state)
+        {:state state :effects []}
+        {:state (assoc-in state [:habit-composer :trigger] (or val "")) :effects []}))
+
+    :habit/composer-update-action
+    (let [[idx val] args
+          acts (vec (or (get-in state [:habit-composer :actions]) [""]))]
+      (if (and (:habit-composer state) (<= 0 idx) (< idx (count acts)))
+        {:state (assoc-in state [:habit-composer :actions idx] (or val "")) :effects []}
+        {:state state :effects []}))
+
+    :habit/composer-add-action
+    (if-not (:habit-composer state)
+      {:state state :effects []}
+      {:state (update-in state [:habit-composer :actions] #(conj (vec (or % [""])) ""))
+       :effects []})
+
+    :habit/composer-remove-action
+    (let [[idx] args
+          acts (vec (or (get-in state [:habit-composer :actions]) [""]))]
+      (if (and (:habit-composer state) (<= 0 idx) (< idx (count acts)))
+        (let [next-acts (into (subvec acts 0 idx) (subvec acts (inc idx)))
+              safe-acts (if (seq next-acts) next-acts [""])]
+          {:state (assoc-in state [:habit-composer :actions] safe-acts) :effects []})
+        {:state state :effects []}))
+
+    :habit/composer-keydown
+    (let [[idx key meta-or-ctrl?] args
+          acts (vec (or (get-in state [:habit-composer :actions]) [""]))]
+      (cond
+        (= key "Escape")
+        {:state (assoc state :habit-composer nil) :effects []}
+
+        (and (= key "Enter") meta-or-ctrl?)
+        (plan-action state [:habit/composer-submit])
+
+        (and (= key "Enter") (= idx (dec (count acts))) (not (str/blank? (nth acts idx ""))))
+        (plan-action state [:habit/composer-add-action])
+
+        :else
+        {:state state :effects []}))
+
+    :habit/composer-submit
+    (if-let [{:keys [timing trigger actions]} (:habit-composer state)]
+      (let [t (str/trim (or trigger ""))
+            clean-acts (model/parse-habit-actions actions false)]
+        (if (and (str/blank? t) (empty? clean-acts))
+          {:state state :effects []}
+          (let [updated (model/add-habit (:habits state)
+                                         {:timing (model/normalize-habit-timing timing)
+                                          :trigger t
+                                          :actions (if (seq clean-acts) clean-acts [""])
+                                          :created-at now
+                                          :updated-at now})]
+            {:state (assoc state :habits updated :habit-composer nil)
+             :effects [[:effect/sync-habits {:immediate? true}]]})))
+      {:state state :effects []})
+
+    :habit/hover-enter
+    (let [[id] args]
+      (cond
+        (or (:editing-pinned? state)
+            (:editing-idea-pinned? state)
+            (:editing-habit-pinned? state)
+            (some? (:dragging-id state))
+            (some? (:dragging-idea-id state))
+            (some? (:dragging-habit-id state))
+            (some? (:composer state))
+            (some? (:idea-composer state))
+            (some? (:habit-composer state))
+            (:android-mode? state))
+        {:state state :effects []}
+
+        (= (:editing-habit-id state) id)
+        {:state state :effects []}
+
+        :else
+        {:state (assoc state
+                       :editing-id nil
+                       :editing-occ-key nil
+                       :editing-pinned? false
+                       :editing-idea-id nil
+                       :editing-idea-pinned? false
+                       :editing-habit-id id
+                       :editing-habit-pinned? false
+                       :open-dropdown nil
+                       :tag-filter-open? false
+                       :dirty? false
+                       :ideas-dirty? false
+                       :habits-dirty? false)
+         :effects (flush-dirty-effects state)}))
+
+    :habit/select
+    (let [[id] args]
+      (if (= (:editing-habit-id state) id)
+        {:state state :effects []}
+        {:state (assoc state
+                       :editing-id nil
+                       :editing-occ-key nil
+                       :editing-pinned? false
+                       :editing-idea-id nil
+                       :editing-idea-pinned? false
+                       :editing-habit-id id
+                       :editing-habit-pinned? false
+                       :composer nil
+                       :idea-composer nil
+                       :habit-composer nil
+                       :open-dropdown nil
+                       :tag-filter-open? false
+                       :dirty? false
+                       :ideas-dirty? false
+                       :habits-dirty? false)
+         :effects (flush-dirty-effects state)}))
+
+    :habit/pin-editor
+    {:state (assoc state :editing-habit-pinned? true) :effects []}
+
+    :habit/unpin-editor
+    {:state (assoc state :editing-habit-pinned? false) :effects []}
+
+    :habit/editor-keydown
+    (let [[key meta-or-ctrl?] args]
+      (cond
+        (= key "Escape")
+        (plan-action state [:entry/close-editor])
+
+        (and (= key "Enter") meta-or-ctrl?)
+        (plan-action state [:entry/close-editor])
+
+        :else
+        {:state state :effects []}))
+
+    :habit/update-timing
+    (let [[id val] args]
+      (if-not (model/find-habit (:habits state) id)
+        {:state state :effects []}
+        {:state (assoc state
+                       :habits (model/update-habit-by-id (:habits state) id
+                                                         #(assoc %
+                                                                 :timing (model/normalize-habit-timing val)
+                                                                 :updated-at now))
+                       :habits-dirty? false)
+         :effects [[:effect/sync-habits {:immediate? true}]]}))
+
+    :habit/update-trigger
+    (let [[id val] args]
+      (if-not (model/find-habit (:habits state) id)
+        {:state state :effects []}
+        {:state (assoc state
+                       :habits (model/update-habit-by-id (:habits state) id
+                                                         #(assoc % :trigger (or val "") :updated-at now))
+                       :habits-dirty? true)
+         :effects [[:effect/sync-habits {:debounced? true}]]}))
+
+    :habit/update-action
+    (let [[id idx val] args
+          h (model/find-habit (:habits state) id)]
+      (if-not h
+        {:state state :effects []}
+        (let [acts (vec (or (:actions h) [""]))]
+          (if (and (<= 0 idx) (< idx (count acts)))
+            {:state (assoc state
+                           :habits (model/update-habit-by-id (:habits state) id
+                                                             #(assoc % :actions (assoc acts idx (or val "")) :updated-at now))
+                           :habits-dirty? true)
+             :effects [[:effect/sync-habits {:debounced? true}]]}
+            {:state state :effects []}))))
+
+    :habit/add-action
+    (let [[id] args
+          h (model/find-habit (:habits state) id)]
+      (if-not h
+        {:state state :effects []}
+        (let [acts (conj (vec (or (:actions h) [""])) "")]
+          {:state (assoc state
+                         :habits (model/update-habit-by-id (:habits state) id
+                                                           #(assoc % :actions acts :updated-at now)))
+           :effects []})))
+
+    :habit/remove-action
+    (let [[id idx] args
+          h (model/find-habit (:habits state) id)]
+      (if-not h
+        {:state state :effects []}
+        (let [acts (vec (or (:actions h) [""]))]
+          (if (and (<= 0 idx) (< idx (count acts)))
+            (let [next-acts (into (subvec acts 0 idx) (subvec acts (inc idx)))
+                  safe-acts (if (seq next-acts) next-acts [""])]
+              {:state (assoc state
+                             :habits (model/update-habit-by-id (:habits state) id
+                                                               #(assoc % :actions safe-acts :updated-at now)))
+               :effects [[:effect/sync-habits {:immediate? true}]]})
+            {:state state :effects []}))))
+
+    :habit/delete
+    (let [[id] args
+          target (model/find-habit (:habits state) id)]
+      (if-not target
+        {:state state :effects []}
+        {:state (assoc state
+                       :habits (model/delete-habit-by-id (:habits state) id)
+                       :editing-habit-id (when (not= (:editing-habit-id state) id) (:editing-habit-id state))
+                       :editing-habit-pinned? false
+                       :habits-dirty? false
+                       :last-deleted-habit target
+                       :toast {:message "Habit stack deleted" :undo-delete-habit? true})
+         :effects [[:effect/sync-habits {:immediate? true}]]}))
+
+    :habit/move-direction
+    (let [[id direction] args
+          updated (model/reorder-habit-direction (:habits state) id direction now)]
+      (if (= updated (:habits state))
+        {:state state :effects []}
+        {:state (assoc state :habits updated)
+         :effects [[:effect/sync-habits {:immediate? true}]]}))
+
+    :habit/drag-start
+    (let [[id] args]
+      {:state (assoc state :dragging-habit-id id :drag-over-habit-id nil)
+       :effects []})
+
+    :habit/drag-over
+    (let [[target-id] args]
+      (if (and (:dragging-habit-id state)
+               (not= (:dragging-habit-id state) target-id)
+               (not= (:drag-over-habit-id state) target-id))
+        {:state (assoc state :drag-over-habit-id target-id) :effects []}
+        {:state state :effects []}))
+
+    :habit/drop
+    (let [[target-id] args]
+      (if-let [dragged (:dragging-habit-id state)]
+        (let [updated (model/reorder-habit-to-target (:habits state) dragged target-id now)
+              changed? (not= updated (:habits state))]
+          {:state (assoc state
+                         :habits updated
+                         :dragging-habit-id nil
+                         :drag-over-habit-id nil
+                         :editing-habit-id nil
+                         :editing-habit-pinned? false)
+           :effects (if changed? [[:effect/sync-habits {:immediate? true}]] [])})
+        {:state (assoc state :dragging-habit-id nil :drag-over-habit-id nil)
+         :effects []}))
+
+    :habit/drag-end
+    {:state (assoc state
+                   :dragging-habit-id nil
+                   :drag-over-habit-id nil
+                   :editing-habit-id nil
+                   :editing-habit-pinned? false)
+     :effects []}
+
+    {:state state :effects []}))
+
+(defn- plan-sheet-action [state action-type args]
+  (case action-type
+    :sheet/loaded
+    (let [[{:keys [spreadsheet-id sheet-title entries row-count
+                   ideas-sheet-title ideas ideas-row-count
+                   habits-sheet-title habits habits-row-count
+                   settings-sheet-title settings settings-row-count
+                   created? silent? user-email]}] args
+          sorted (model/sort-entries entries)
+          sorted-ideas (if (some? ideas) (model/sort-ideas ideas) (:ideas state))
+          sorted-habits (if (some? habits) (model/sort-habits habits) (:habits state))
+          keep-local-entries? (and silent? (unsynced-entries? state))
+          keep-local-ideas? (and silent? (unsynced-ideas? state))
+          keep-local-habits? (and silent? (unsynced-habits? state))
+          eff-entries (if keep-local-entries?
+                        (model/merge-entries (:synced-entries state) (:entries state) sorted)
+                        sorted)
+          eff-ideas (if keep-local-ideas?
+                      (model/merge-ideas (:synced-ideas state) (:ideas state) sorted-ideas)
+                      sorted-ideas)
+          eff-habits (if keep-local-habits?
+                       (model/merge-habits (:synced-habits state) (:habits state) sorted-habits)
+                       sorted-habits)
+          eff-email (or user-email (:user-email state))
+          eff-ideas-title (or ideas-sheet-title (:ideas-sheet-title state) "Aspirational")
+          eff-ideas-rc (or ideas-row-count (inc (count sorted-ideas)))
+          eff-habits-title (or habits-sheet-title (:habits-sheet-title state) "Habit Stacks")
+          eff-habits-rc (or habits-row-count (inc (count sorted-habits)))
+          eff-settings-title (or settings-sheet-title (:settings-sheet-title state) "Settings")
+          eff-settings (if (map? settings)
+                         (model/merge-settings (:sheet-settings state) settings)
+                         (or (:sheet-settings state) {}))
+          eff-settings-rc (or settings-row-count (inc (count eff-settings)))
+          ui-prefs (model/settings-map->ui-prefs eff-settings)
+          next-pos (or (:ideas-panel-position ui-prefs) (:ideas-panel-position state))
+          next-col (if (contains? ui-prefs :ideas-panel-collapsed?)
+                     (:ideas-panel-collapsed? ui-prefs)
+                     (:ideas-panel-collapsed? state))
+          next-habits-col (if (contains? ui-prefs :habits-panel-collapsed?)
+                            (:habits-panel-collapsed? ui-prefs)
+                            (:habits-panel-collapsed? state))
+          prefs-changed? (or (not= next-pos (:ideas-panel-position state))
+                             (not= next-col (:ideas-panel-collapsed? state))
+                             (not= next-habits-col (:habits-panel-collapsed? state)))
+          next-colors (model/ensure-tag-colors (concat eff-entries eff-ideas) (:tag-colors state))]
+      {:state (cond-> (assoc state
+                             :auth-status :ready
+                             :auth-popup-blocked? false
+                             :spreadsheet-id spreadsheet-id
+                             :sheet-title (or sheet-title "Entries")
+                             :ideas-sheet-title eff-ideas-title
+                             :habits-sheet-title eff-habits-title
+                             :settings-sheet-title eff-settings-title
+                             :settings-row-count eff-settings-rc
+                             :sheet-settings eff-settings
+                             :ideas-panel-position next-pos
+                             :ideas-panel-collapsed? next-col
+                             :habits-panel-collapsed? next-habits-col
+                             :user-email eff-email
+                             :entries eff-entries
+                             :synced-entries sorted
+                             :ideas eff-ideas
+                             :synced-ideas sorted-ideas
+                             :habits eff-habits
+                             :synced-habits sorted-habits
+                             :tag-colors next-colors
+                             :sheet-row-count (or row-count (inc (count sorted)))
+                             :ideas-row-count eff-ideas-rc
+                             :habits-row-count eff-habits-rc
+                             :sync-status (if (or keep-local-entries? keep-local-ideas? keep-local-habits?) :saving :synced)
+                             :sync-error nil
+                             :dirty? keep-local-entries?
+                             :ideas-dirty? keep-local-ideas?
+                             :habits-dirty? keep-local-habits?)
+                created? (assoc :toast {:message "Created new \"Lifestream\" Google Sheet"}))
+       :effects (cond-> [[:effect/save-session
+                          (cond-> {:storage-mode :google
+                                   :access-token (:access-token state)
+                                   :expires-at (:token-expires-at state)
+                                   :spreadsheet-id spreadsheet-id
+                                   :sheet-title (or sheet-title "Entries")
+                                   :sheet-row-count (or row-count (inc (count sorted)))
+                                   :cached-entries eff-entries
+                                   :synced-entries sorted
+                                   :ideas-sheet-title eff-ideas-title
+                                   :ideas-row-count eff-ideas-rc
+                                   :cached-ideas eff-ideas
+                                   :synced-ideas sorted-ideas
+                                   :habits-sheet-title eff-habits-title
+                                   :habits-row-count eff-habits-rc
+                                   :cached-habits eff-habits
+                                   :synced-habits sorted-habits
+                                   :sheet-settings eff-settings
+                                   :settings-dirty? (boolean (:settings-dirty? state))}
+                            eff-email (assoc :user-email eff-email))]]
+                  (:settings-dirty? state) (conj [:effect/sync-settings])
+                  prefs-changed? (conj [:effect/save-prefs {:ideas-panel-position next-pos
+                                                            :ideas-panel-collapsed? next-col
+                                                            :habits-panel-collapsed? next-habits-col}])
+                  (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors])
+                  (not silent?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
+
+    :sheet/background-refresh
+    (if (and (= (:storage-mode state) :google)
+             (not (:android-mode? state))
+             (= (:auth-status state) :ready)
+             (not (:offline? state))
+             (some? (:access-token state))
+             (not (:token-expired? state))
+             (not= (:sync-status state) :saving)
+             (not (unsynced-entries? state))
+             (not (unsynced-ideas? state))
+             (not (unsynced-habits? state))
+             (nil? (:editing-id state))
+             (nil? (:editing-idea-id state))
+             (nil? (:editing-habit-id state))
+             (nil? (:composer state))
+             (nil? (:idea-composer state))
+             (nil? (:habit-composer state)))
+      {:state state
+       :effects [[:effect/load-or-create-sheet {:access-token (:access-token state)
+                                                :spreadsheet-id (:spreadsheet-id state)
+                                                :user-email (:user-email state)
+                                                :silent? true}]]}
+      {:state state :effects []})
+
+    :sheet/refresh
+    (cond
+      (:android-mode? state)
+      {:state (assoc state :sync-status :saving :sync-error nil)
+       :effects [[:effect/android-refresh]]}
+
+      (and (= (:storage-mode state) :google) (:access-token state))
+      (let [entries-dirty? (unsynced-entries? state)
+            ideas-dirty? (unsynced-ideas? state)
+            habits-dirty? (unsynced-habits? state)
+            settings-dirty? (boolean (:settings-dirty? state))
+            any-dirty? (or entries-dirty? ideas-dirty? habits-dirty? settings-dirty?)]
+        {:state (assoc state :sync-status :saving :sync-error nil)
+         :effects (if any-dirty?
+                    (cond-> []
+                      entries-dirty? (conj [:effect/sync-entries {:immediate? true}])
+                      ideas-dirty? (conj [:effect/sync-ideas {:immediate? true}])
+                      habits-dirty? (conj [:effect/sync-habits {:immediate? true}])
+                      settings-dirty? (conj [:effect/sync-settings]))
+                    [[:effect/load-or-create-sheet {:access-token (:access-token state)
+                                                    :spreadsheet-id (:spreadsheet-id state)
+                                                    :user-email (:user-email state)
+                                                    :silent? true}]])})
+
+      :else
+      {:state state :effects []})
+
+    :sheet/sync-started
+    {:state (assoc state :sync-status :saving :sync-error nil)
+     :effects []}
+
+    :sheet/sync-succeeded
+    (let [[{:keys [row-count entries synced-entries still-dirty?]}] args
+          next-rc (or row-count (:sheet-row-count state))
+          next-entries (if (some? entries) (model/sort-entries entries) (:entries state))
+          next-synced (if (some? synced-entries) (model/sort-entries synced-entries) next-entries)
+          next-colors (if (some? entries)
+                        (model/ensure-tag-colors (concat next-entries (:ideas state)) (:tag-colors state))
+                        (:tag-colors state))]
+      {:state (assoc state
+                     :entries next-entries
+                     :synced-entries next-synced
+                     :tag-colors next-colors
+                     :sync-status (if still-dirty? :saving :synced)
+                     :sync-error nil
+                     :dirty? (boolean still-dirty?)
+                     :sheet-row-count next-rc)
+       :effects (cond-> []
+                  (= (:storage-mode state) :google)
+                  (conj [:effect/save-session
+                         (cond-> {:storage-mode :google
+                                  :access-token (:access-token state)
+                                  :expires-at (:token-expires-at state)
+                                  :spreadsheet-id (:spreadsheet-id state)
+                                  :sheet-title (:sheet-title state)
+                                  :sheet-row-count next-rc
+                                  :cached-entries next-entries
+                                  :synced-entries next-synced
+                                  :ideas-sheet-title (:ideas-sheet-title state)
+                                  :ideas-row-count (:ideas-row-count state)
+                                  :cached-ideas (:ideas state)
+                                  :synced-ideas (or (:synced-ideas state) (:ideas state))}
+                           (:user-email state) (assoc :user-email (:user-email state)))])
+                  (not= next-colors (:tag-colors state))
+                  (conj [:effect/save-tag-colors next-colors]))})
+
+    :sheet/ideas-sync-succeeded
+    (let [[{:keys [row-count ideas synced-ideas still-dirty?]}] args
+          next-rc (or row-count (:ideas-row-count state))
+          next-ideas (if (some? ideas) (model/sort-ideas ideas) (:ideas state))
+          next-synced (if (some? synced-ideas) (model/sort-ideas synced-ideas) next-ideas)
+          next-colors (if (some? ideas)
+                        (model/ensure-tag-colors (concat (:entries state) next-ideas) (:tag-colors state))
+                        (:tag-colors state))]
+      {:state (assoc state
+                     :ideas next-ideas
+                     :synced-ideas next-synced
+                     :tag-colors next-colors
+                     :sync-status (if still-dirty? :saving :synced)
+                     :sync-error nil
+                     :ideas-dirty? (boolean still-dirty?)
+                     :ideas-row-count next-rc)
+       :effects (cond-> []
+                  (= (:storage-mode state) :google)
+                  (conj [:effect/save-session
+                         (cond-> {:storage-mode :google
+                                  :access-token (:access-token state)
+                                  :expires-at (:token-expires-at state)
+                                  :spreadsheet-id (:spreadsheet-id state)
+                                  :sheet-title (:sheet-title state)
+                                  :sheet-row-count (:sheet-row-count state)
+                                  :cached-entries (:entries state)
+                                  :synced-entries (or (:synced-entries state) (:entries state))
+                                  :ideas-sheet-title (:ideas-sheet-title state)
+                                  :ideas-row-count next-rc
+                                  :cached-ideas next-ideas
+                                  :synced-ideas next-synced}
+                           (:user-email state) (assoc :user-email (:user-email state)))])
+                  (not= next-colors (:tag-colors state))
+                  (conj [:effect/save-tag-colors next-colors]))})
+
+    :sheet/habits-sync-succeeded
+    (let [[{:keys [row-count habits synced-habits still-dirty?]}] args
+          next-rc (or row-count (:habits-row-count state))
+          next-habits (if (some? habits) (model/sort-habits habits) (:habits state))
+          next-synced (if (some? synced-habits) (model/sort-habits synced-habits) next-habits)]
+      {:state (assoc state
+                     :habits next-habits
+                     :synced-habits next-synced
+                     :sync-status (if still-dirty? :saving :synced)
+                     :sync-error nil
+                     :habits-dirty? (boolean still-dirty?)
+                     :habits-row-count next-rc)
+       :effects (if (= (:storage-mode state) :google)
+                  [[:effect/save-session
+                    (cond-> {:storage-mode :google
+                             :access-token (:access-token state)
+                             :expires-at (:token-expires-at state)
+                             :spreadsheet-id (:spreadsheet-id state)
+                             :sheet-title (:sheet-title state)
+                             :sheet-row-count (:sheet-row-count state)
+                             :cached-entries (:entries state)
+                             :synced-entries (or (:synced-entries state) (:entries state))
+                             :ideas-sheet-title (:ideas-sheet-title state)
+                             :ideas-row-count (:ideas-row-count state)
+                             :cached-ideas (:ideas state)
+                             :synced-ideas (or (:synced-ideas state) (:ideas state))
+                             :habits-sheet-title (:habits-sheet-title state)
+                             :habits-row-count next-rc
+                             :cached-habits next-habits
+                             :synced-habits next-synced}
+                      (:user-email state) (assoc :user-email (:user-email state)))]]
+                  [])})
+
+    :sheet/sync-failed
+    (let [[{:keys [message unauthorized? target]}] args]
+      {:state (cond-> (assoc state
+                             :sync-status :error
+                             :sync-error message
+                             :token-expired? (if (some? unauthorized?)
+                                               (boolean unauthorized?)
+                                               (:token-expired? state)))
+                (not (contains? #{:ideas :habits} target)) (assoc :dirty? true)
+                (= target :ideas) (assoc :ideas-dirty? true)
+                (= target :habits) (assoc :habits-dirty? true))
+       :effects []})
+
+    :sheet/settings-sync-succeeded
+    (let [[{:keys [row-count settings]}] args
+          eff-settings (or settings (:sheet-settings state) {})
+          ui-prefs (model/settings-map->ui-prefs eff-settings)]
+      {:state (cond-> (assoc state
+                             :sheet-settings eff-settings
+                             :settings-dirty? false
+                             :settings-row-count (or row-count (:settings-row-count state)))
+                (:ideas-panel-position ui-prefs)
+                (assoc :ideas-panel-position (:ideas-panel-position ui-prefs))
+                (contains? ui-prefs :ideas-panel-collapsed?)
+                (assoc :ideas-panel-collapsed? (:ideas-panel-collapsed? ui-prefs))
+                (contains? ui-prefs :habits-panel-collapsed?)
+                (assoc :habits-panel-collapsed? (:habits-panel-collapsed? ui-prefs)))
+       :effects (if (= (:storage-mode state) :google)
+                  [[:effect/save-session {:sheet-settings eff-settings
+                                          :settings-dirty? false}]]
+                  [])})
+
+    {:state state :effects []}))
+
 (defn plan-action
   "Pure state transition function: takes [state action] and returns {:state new-state :effects [...]}.
    All side effects are returned as data vectors for the imperative shell to execute."
@@ -678,6 +1322,14 @@
       (and (keyword? action-type)
            (contains? #{"idea" "ideas"} (namespace action-type)))
       (plan-idea-action state action-type args now)
+
+      (and (keyword? action-type)
+           (contains? #{"habit" "habits"} (namespace action-type)))
+      (plan-habit-action state action-type args now)
+
+      (and (keyword? action-type)
+           (= "sheet" (namespace action-type)))
+      (plan-sheet-action state action-type args)
 
       :else
       (case action-type
@@ -738,13 +1390,17 @@
                                      :sheet-title (:sheet-title state)
                                      :sheet-row-count (:sheet-row-count state)
                                      :ideas-sheet-title (:ideas-sheet-title state)
-                                     :ideas-row-count (:ideas-row-count state)}
+                                     :ideas-row-count (:ideas-row-count state)
+                                     :habits-sheet-title (:habits-sheet-title state)
+                                     :habits-row-count (:habits-row-count state)}
                               eff-email (assoc :user-email eff-email))]
             schedule-effect (when expires-at
                               [:effect/schedule-token-refresh {:expires-at expires-at}])
             entries-dirty? (unsynced-entries? state)
             ideas-dirty? (unsynced-ideas? state)
-            any-dirty? (or entries-dirty? ideas-dirty?)]
+            habits-dirty? (unsynced-habits? state)
+            settings-dirty? (boolean (:settings-dirty? state))
+            any-dirty? (or entries-dirty? ideas-dirty? habits-dirty? settings-dirty?)]
         (if already-loaded?
           {:state (assoc state
                          :access-token access-token
@@ -762,6 +1418,10 @@
                       (conj [:effect/sync-entries {:immediate? true}])
                       (and (not skip-reload?) ideas-dirty?)
                       (conj [:effect/sync-ideas {:immediate? true}])
+                      (and (not skip-reload?) habits-dirty?)
+                      (conj [:effect/sync-habits {:immediate? true}])
+                      (and (not skip-reload?) settings-dirty?)
+                      (conj [:effect/sync-settings])
                       (and (not skip-reload?) (not any-dirty?))
                       (conj [:effect/load-or-create-sheet
                              {:access-token access-token
@@ -785,7 +1445,9 @@
       :auth/restore-session
       (let [[{:keys [storage-mode access-token expires-at token-valid? user-email
                      spreadsheet-id sheet-title sheet-row-count cached-entries synced-entries
-                     ideas-sheet-title ideas-row-count cached-ideas synced-ideas]}] args]
+                     ideas-sheet-title ideas-row-count cached-ideas synced-ideas
+                     habits-sheet-title habits-row-count cached-habits synced-habits
+                     sheet-settings settings-dirty?]}] args]
         (cond
           (= storage-mode :demo)
           {:state (assoc state
@@ -799,7 +1461,9 @@
                 base-entries (if (some? synced-entries) (model/sort-entries synced-entries) entries)
                 ideas (if (seq cached-ideas) (model/sort-ideas cached-ideas) [])
                 base-ideas (if (some? synced-ideas) (model/sort-ideas synced-ideas) ideas)
-                has-cache? (or (some? spreadsheet-id) (seq entries) (seq ideas))
+                habits (if (seq cached-habits) (model/sort-habits cached-habits) [])
+                base-habits (if (some? synced-habits) (model/sort-habits synced-habits) habits)
+                has-cache? (or (some? spreadsheet-id) (seq entries) (seq ideas) (seq habits))
                 base-state (assoc state
                                   :storage-mode :google
                                   :auth-status (if (or token-valid? has-cache?) :ready :loading-sheet)
@@ -812,10 +1476,16 @@
                                   :sheet-row-count (or sheet-row-count (inc (count entries)))
                                   :ideas-sheet-title (or ideas-sheet-title "Aspirational")
                                   :ideas-row-count (or ideas-row-count (inc (count ideas)))
+                                  :habits-sheet-title (or habits-sheet-title "Habit Stacks")
+                                  :habits-row-count (or habits-row-count (inc (count habits)))
                                   :entries entries
                                   :synced-entries base-entries
                                   :ideas ideas
                                   :synced-ideas base-ideas
+                                  :habits habits
+                                  :synced-habits base-habits
+                                  :sheet-settings (if (map? sheet-settings) sheet-settings (:sheet-settings state))
+                                  :settings-dirty? (boolean settings-dirty?)
                                   :sync-status (if token-valid? :saving :idle))]
             (cond
               token-valid?
@@ -846,14 +1516,14 @@
             blocked? (boolean popup-blocked?)]
         (if token-still-valid?
           {:state state :effects []}
-          {:state (cond-> (-> (close-open-editors state)
-                              (assoc :token-expired? true
-                                     :auth-popup-blocked? blocked?
-                                     :sync-status (if ready? :error :idle)
-                                     :sync-error (when ready?
-                                                   (if blocked?
-                                                     "Session expired — click anywhere to reconnect automatically."
-                                                     "Session expired — click Re-sign in to sync."))))
+          {:state (cond-> (assoc state
+                                 :token-expired? true
+                                 :auth-popup-blocked? blocked?
+                                 :sync-status (if ready? :error :idle)
+                                 :sync-error (when ready?
+                                               (if blocked?
+                                                 "Session expired — click anywhere to reconnect and sync."
+                                                 "Session expired — click Re-sign in to sync.")))
                     (not ready?)
                     (assoc :auth-status :signed-out
                            :auth-error (when blocked?
@@ -863,26 +1533,37 @@
       :system/set-online
       (let [[online?] args
             is-offline? (not (boolean online?))
-            next-state (cond-> (assoc state :offline? is-offline?)
-                         is-offline? close-open-editors)]
+            next-state (assoc state :offline? is-offline?)]
         (if (or is-offline?
                 (not= (:storage-mode state) :google)
                 (not= (:auth-status state) :ready))
           {:state next-state :effects []}
-          {:state next-state
-           :effects (cond
-                      (:android-mode? state)
-                      [[:effect/android-refresh]]
+          (let [entries-dirty? (unsynced-entries? next-state)
+                ideas-dirty? (unsynced-ideas? next-state)
+                habits-dirty? (unsynced-habits? next-state)
+                settings-dirty? (boolean (:settings-dirty? next-state))
+                any-dirty? (or entries-dirty? ideas-dirty? habits-dirty? settings-dirty?)]
+            {:state next-state
+             :effects (cond
+                        (:android-mode? state)
+                        [[:effect/android-refresh]]
 
-                      (or (:token-expired? state) (str/blank? (or (:access-token state) "")))
-                      [[:effect/google-silent-refresh {:client-id (:google-client-id state)
-                                                       :hint (:user-email state)}]]
+                        (or (:token-expired? state) (str/blank? (or (:access-token state) "")))
+                        [[:effect/google-silent-refresh {:client-id (:google-client-id state)
+                                                         :hint (:user-email state)}]]
 
-                      :else
-                      [[:effect/load-or-create-sheet {:access-token (:access-token state)
-                                                      :spreadsheet-id (:spreadsheet-id state)
-                                                      :user-email (:user-email state)
-                                                      :silent? true}]])}))
+                        any-dirty?
+                        (cond-> []
+                          entries-dirty? (conj [:effect/sync-entries {:immediate? true}])
+                          ideas-dirty? (conj [:effect/sync-ideas {:immediate? true}])
+                          habits-dirty? (conj [:effect/sync-habits {:immediate? true}])
+                          settings-dirty? (conj [:effect/sync-settings]))
+
+                        :else
+                        [[:effect/load-or-create-sheet {:access-token (:access-token state)
+                                                        :spreadsheet-id (:spreadsheet-id state)
+                                                        :user-email (:user-email state)
+                                                        :silent? true}]])})))
 
       :system/check-day-rollover
       (let [[new-today] args]
@@ -928,13 +1609,15 @@
                    [:effect/load-demo-entries {:today (:today state)}])]}
 
       :demo/entries-loaded
-      (let [[entries ideas] args
+      (let [[entries ideas habits] args
             sorted (model/sort-entries entries)
             sorted-ideas (model/sort-ideas (or ideas []))
+            sorted-habits (model/sort-habits (or habits []))
             next-colors (model/ensure-tag-colors (concat sorted sorted-ideas) (:tag-colors state))]
         {:state (assoc state
                        :entries sorted
                        :ideas sorted-ideas
+                       :habits sorted-habits
                        :tag-colors next-colors
                        :sync-status :synced)
          :effects (cond-> [[:effect/scroll-to-today {:behavior "auto"}]]
@@ -947,6 +1630,7 @@
                                      :hide-completed? (:hide-completed? state)
                                      :ideas-panel-position (:ideas-panel-position state)
                                      :ideas-panel-collapsed? (:ideas-panel-collapsed? state)
+                                     :habits-panel-collapsed? (:habits-panel-collapsed? state)
                                      :android-mode? (:android-mode? state)
                                      :tag-mru (:tag-mru state)
                                      :tag-colors (:tag-colors state)})
@@ -966,260 +1650,82 @@
        :effects [[:effect/android-send-test-notifications]]}
 
       :android/state-pushed
-      (let [[{:keys [storage-mode auth-status entries ideas spreadsheet-id sheet-title
-                     ideas-sheet-title settings-sheet-title ideas-panel-position
-                     ideas-panel-collapsed? sync-status sync-error auth-error scroll-to-today?]}] args
+      (let [[{:keys [storage-mode auth-status entries ideas habits spreadsheet-id sheet-title
+                     ideas-sheet-title habits-sheet-title settings-sheet-title ideas-panel-position
+                     ideas-panel-collapsed? habits-panel-collapsed? offline? pending-sync?
+                     sync-status sync-error auth-error scroll-to-today?]}] args
             next-status (or auth-status (:auth-status state))
             becoming-ready? (and (not= (:auth-status state) :ready)
                                  (= next-status :ready))
             sorted-entries (when (some? entries) (model/sort-entries entries))
             sorted-ideas (when (some? ideas) (model/sort-ideas ideas))
-            all-for-colors (concat (or sorted-entries (:entries state))
-                                   (or sorted-ideas (:ideas state)))
-            next-colors (if (or (some? sorted-entries) (some? sorted-ideas))
+            sorted-habits (when (some? habits) (model/sort-habits habits))
+            ;; Preserve in-progress debounced typing in the WebView via 3-way merge when Kotlin pushes updates
+            eff-entries (when (some? sorted-entries)
+                          (if (and (:dirty? state) (some? (:synced-entries state)))
+                            (model/merge-entries (:synced-entries state) (:entries state) sorted-entries)
+                            sorted-entries))
+            eff-ideas (when (some? sorted-ideas)
+                        (if (and (:ideas-dirty? state) (some? (:synced-ideas state)))
+                          (model/merge-ideas (:synced-ideas state) (:ideas state) sorted-ideas)
+                          sorted-ideas))
+            eff-habits (when (some? sorted-habits)
+                         (if (and (:habits-dirty? state) (some? (:synced-habits state)))
+                           (model/merge-habits (:synced-habits state) (:habits state) sorted-habits)
+                           sorted-habits))
+            entries-still-dirty? (boolean (and (some? eff-entries) (not= eff-entries sorted-entries)))
+            ideas-still-dirty? (boolean (and (some? eff-ideas) (not= eff-ideas sorted-ideas)))
+            habits-still-dirty? (boolean (and (some? eff-habits) (not= eff-habits sorted-habits)))
+            all-for-colors (concat (or eff-entries (:entries state))
+                                   (or eff-ideas (:ideas state)))
+            next-colors (if (or (some? eff-entries) (some? eff-ideas))
                           (model/ensure-tag-colors all-for-colors (:tag-colors state))
                           (:tag-colors state))]
         {:state (cond-> state
                   (some? storage-mode) (assoc :storage-mode storage-mode)
                   (some? auth-status) (assoc :auth-status auth-status)
-                  (some? sorted-entries) (assoc :entries sorted-entries)
-                  (some? sorted-ideas) (assoc :ideas sorted-ideas)
-                  (or (some? sorted-entries) (some? sorted-ideas)) (assoc :tag-colors next-colors)
+                  (some? eff-entries) (assoc :entries eff-entries)
+                  (some? sorted-entries) (assoc :synced-entries sorted-entries)
+                  (some? eff-ideas) (assoc :ideas eff-ideas)
+                  (some? sorted-ideas) (assoc :synced-ideas sorted-ideas)
+                  (some? eff-habits) (assoc :habits eff-habits)
+                  (some? sorted-habits) (assoc :synced-habits sorted-habits)
+                  (or (some? eff-entries) (some? eff-ideas)) (assoc :tag-colors next-colors)
                   (some? spreadsheet-id) (assoc :spreadsheet-id spreadsheet-id)
                   (some? sheet-title) (assoc :sheet-title sheet-title)
                   (some? ideas-sheet-title) (assoc :ideas-sheet-title ideas-sheet-title)
+                  (some? habits-sheet-title) (assoc :habits-sheet-title habits-sheet-title)
                   (some? settings-sheet-title) (assoc :settings-sheet-title settings-sheet-title)
                   (some? ideas-panel-position) (assoc :ideas-panel-position (model/normalize-ideas-panel-position ideas-panel-position))
                   (some? ideas-panel-collapsed?) (assoc :ideas-panel-collapsed? (boolean ideas-panel-collapsed?))
+                  (some? habits-panel-collapsed?) (assoc :habits-panel-collapsed? (boolean habits-panel-collapsed?))
+                  (some? offline?) (assoc :offline? (boolean offline?))
                   (some? sync-status) (assoc :sync-status sync-status)
                   (contains? (first args) :sync-error) (assoc :sync-error sync-error)
                   (contains? (first args) :auth-error) (assoc :auth-error auth-error)
-                  (= sync-status :synced) (assoc :dirty? false :ideas-dirty? false))
+                  (and (= sync-status :synced) (not pending-sync?))
+                  (assoc :dirty? entries-still-dirty?
+                         :ideas-dirty? ideas-still-dirty?
+                         :habits-dirty? habits-still-dirty?))
          :effects (cond-> []
                     (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors])
                     (or becoming-ready? scroll-to-today?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
 
-      ;; --- Google Sheet Lifecycle ---
-      :sheet/loaded
-      (let [[{:keys [spreadsheet-id sheet-title entries row-count
-                     ideas-sheet-title ideas ideas-row-count
-                     settings-sheet-title settings settings-row-count
-                     created? silent? user-email]}] args
-            sorted (model/sort-entries entries)
-            sorted-ideas (if (some? ideas) (model/sort-ideas ideas) (:ideas state))
-            keep-local-entries? (and silent? (unsynced-entries? state))
-            keep-local-ideas? (and silent? (unsynced-ideas? state))
-            eff-entries (if keep-local-entries?
-                          (model/merge-entries (:synced-entries state) (:entries state) sorted)
-                          sorted)
-            eff-ideas (if keep-local-ideas?
-                        (model/merge-ideas (:synced-ideas state) (:ideas state) sorted-ideas)
-                        sorted-ideas)
-            eff-email (or user-email (:user-email state))
-            eff-ideas-title (or ideas-sheet-title (:ideas-sheet-title state) "Aspirational")
-            eff-ideas-rc (or ideas-row-count (inc (count sorted-ideas)))
-            eff-settings-title (or settings-sheet-title (:settings-sheet-title state) "Settings")
-            eff-settings (if (map? settings)
-                           (model/merge-settings (:sheet-settings state) settings)
-                           (or (:sheet-settings state) {}))
-            eff-settings-rc (or settings-row-count (inc (count eff-settings)))
-            ui-prefs (model/settings-map->ui-prefs eff-settings)
-            next-pos (or (:ideas-panel-position ui-prefs) (:ideas-panel-position state))
-            next-col (if (contains? ui-prefs :ideas-panel-collapsed?)
-                       (:ideas-panel-collapsed? ui-prefs)
-                       (:ideas-panel-collapsed? state))
-            prefs-changed? (or (not= next-pos (:ideas-panel-position state))
-                               (not= next-col (:ideas-panel-collapsed? state)))
-            next-colors (model/ensure-tag-colors (concat eff-entries eff-ideas) (:tag-colors state))]
-        {:state (cond-> (assoc state
-                               :auth-status :ready
-                               :auth-popup-blocked? false
-                               :spreadsheet-id spreadsheet-id
-                               :sheet-title (or sheet-title "Entries")
-                               :ideas-sheet-title eff-ideas-title
-                               :settings-sheet-title eff-settings-title
-                               :settings-row-count eff-settings-rc
-                               :sheet-settings eff-settings
-                               :ideas-panel-position next-pos
-                               :ideas-panel-collapsed? next-col
-                               :user-email eff-email
-                               :entries eff-entries
-                               :synced-entries sorted
-                               :ideas eff-ideas
-                               :synced-ideas sorted-ideas
-                               :tag-colors next-colors
-                               :sheet-row-count (or row-count (inc (count sorted)))
-                               :ideas-row-count eff-ideas-rc
-                               :sync-status (if (or keep-local-entries? keep-local-ideas?) :saving :synced)
-                               :sync-error nil
-                               :dirty? keep-local-entries?
-                               :ideas-dirty? keep-local-ideas?)
-                  created? (assoc :toast {:message "Created new \"Lifestream\" Google Sheet"}))
-         :effects (cond-> [[:effect/save-session
-                            (cond-> {:storage-mode :google
-                                     :access-token (:access-token state)
-                                     :expires-at (:token-expires-at state)
-                                     :spreadsheet-id spreadsheet-id
-                                     :sheet-title (or sheet-title "Entries")
-                                     :sheet-row-count (or row-count (inc (count sorted)))
-                                     :cached-entries eff-entries
-                                     :synced-entries sorted
-                                     :ideas-sheet-title eff-ideas-title
-                                     :ideas-row-count eff-ideas-rc
-                                     :cached-ideas eff-ideas
-                                     :synced-ideas sorted-ideas}
-                              eff-email (assoc :user-email eff-email))]]
-                    prefs-changed? (conj [:effect/save-prefs {:ideas-panel-position next-pos
-                                                              :ideas-panel-collapsed? next-col}])
-                    (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors])
-                    (not silent?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
-
-      :sheet/background-refresh
-      (if (and (= (:storage-mode state) :google)
-               (not (:android-mode? state))
-               (= (:auth-status state) :ready)
-               (not (:offline? state))
-               (some? (:access-token state))
-               (not (:token-expired? state))
-               (not= (:sync-status state) :saving)
-               (not (unsynced-entries? state))
-               (not (unsynced-ideas? state))
-               (nil? (:editing-id state))
-               (nil? (:editing-idea-id state))
-               (nil? (:composer state))
-               (nil? (:idea-composer state)))
-        {:state state
-         :effects [[:effect/load-or-create-sheet {:access-token (:access-token state)
-                                                  :spreadsheet-id (:spreadsheet-id state)
-                                                  :user-email (:user-email state)
-                                                  :silent? true}]]}
-        {:state state :effects []})
-
-      :sheet/refresh
-      (cond
-        (:android-mode? state)
-        {:state (assoc state :sync-status :saving :sync-error nil)
-         :effects [[:effect/android-refresh]]}
-
-        (and (= (:storage-mode state) :google) (:access-token state))
-        {:state (assoc state :sync-status :saving :sync-error nil)
-         :effects [[:effect/load-or-create-sheet {:access-token (:access-token state)
-                                                  :spreadsheet-id (:spreadsheet-id state)
-                                                  :user-email (:user-email state)
-                                                  :silent? true}]]}
-
-        :else
-        {:state state :effects []})
-
-      :sheet/sync-started
-      {:state (assoc state :sync-status :saving :sync-error nil)
-       :effects []}
-
-      :sheet/sync-succeeded
-      (let [[{:keys [row-count entries synced-entries still-dirty?]}] args
-            next-rc (or row-count (:sheet-row-count state))
-            next-entries (if (some? entries) (model/sort-entries entries) (:entries state))
-            next-synced (if (some? synced-entries) (model/sort-entries synced-entries) next-entries)
-            next-colors (if (some? entries)
-                          (model/ensure-tag-colors (concat next-entries (:ideas state)) (:tag-colors state))
-                          (:tag-colors state))]
-        {:state (assoc state
-                       :entries next-entries
-                       :synced-entries next-synced
-                       :tag-colors next-colors
-                       :sync-status (if still-dirty? :saving :synced)
-                       :sync-error nil
-                       :dirty? (boolean still-dirty?)
-                       :sheet-row-count next-rc)
-         :effects (cond-> []
-                    (= (:storage-mode state) :google)
-                    (conj [:effect/save-session
-                           (cond-> {:storage-mode :google
-                                    :access-token (:access-token state)
-                                    :expires-at (:token-expires-at state)
-                                    :spreadsheet-id (:spreadsheet-id state)
-                                    :sheet-title (:sheet-title state)
-                                    :sheet-row-count next-rc
-                                    :cached-entries next-entries
-                                    :synced-entries next-synced
-                                    :ideas-sheet-title (:ideas-sheet-title state)
-                                    :ideas-row-count (:ideas-row-count state)
-                                    :cached-ideas (:ideas state)
-                                    :synced-ideas (or (:synced-ideas state) (:ideas state))}
-                             (:user-email state) (assoc :user-email (:user-email state)))])
-                    (not= next-colors (:tag-colors state))
-                    (conj [:effect/save-tag-colors next-colors]))})
-
-      :sheet/ideas-sync-succeeded
-      (let [[{:keys [row-count ideas synced-ideas still-dirty?]}] args
-            next-rc (or row-count (:ideas-row-count state))
-            next-ideas (if (some? ideas) (model/sort-ideas ideas) (:ideas state))
-            next-synced (if (some? synced-ideas) (model/sort-ideas synced-ideas) next-ideas)
-            next-colors (if (some? ideas)
-                          (model/ensure-tag-colors (concat (:entries state) next-ideas) (:tag-colors state))
-                          (:tag-colors state))]
-        {:state (assoc state
-                       :ideas next-ideas
-                       :synced-ideas next-synced
-                       :tag-colors next-colors
-                       :sync-status (if still-dirty? :saving :synced)
-                       :sync-error nil
-                       :ideas-dirty? (boolean still-dirty?)
-                       :ideas-row-count next-rc)
-         :effects (cond-> []
-                    (= (:storage-mode state) :google)
-                    (conj [:effect/save-session
-                           (cond-> {:storage-mode :google
-                                    :access-token (:access-token state)
-                                    :expires-at (:token-expires-at state)
-                                    :spreadsheet-id (:spreadsheet-id state)
-                                    :sheet-title (:sheet-title state)
-                                    :sheet-row-count (:sheet-row-count state)
-                                    :cached-entries (:entries state)
-                                    :synced-entries (or (:synced-entries state) (:entries state))
-                                    :ideas-sheet-title (:ideas-sheet-title state)
-                                    :ideas-row-count next-rc
-                                    :cached-ideas next-ideas
-                                    :synced-ideas next-synced}
-                             (:user-email state) (assoc :user-email (:user-email state)))])
-                    (not= next-colors (:tag-colors state))
-                    (conj [:effect/save-tag-colors next-colors]))})
-
-      :sheet/sync-failed
-      (let [[{:keys [message unauthorized? target]}] args]
-        {:state (cond-> (-> (close-open-editors state)
-                            (assoc :sync-status :error
-                                   :sync-error message
-                                   :token-expired? (boolean unauthorized?)))
-                  (and unauthorized? (not= target :ideas)) (assoc :dirty? true)
-                  (and unauthorized? (= target :ideas)) (assoc :ideas-dirty? true))
-         :effects []})
-
-      :sheet/settings-sync-succeeded
-      (let [[{:keys [row-count settings]}] args
-            eff-settings (or settings (:sheet-settings state) {})
-            ui-prefs (model/settings-map->ui-prefs eff-settings)]
-        {:state (cond-> (assoc state
-                               :sheet-settings eff-settings
-                               :settings-row-count (or row-count (:settings-row-count state)))
-                  (:ideas-panel-position ui-prefs)
-                  (assoc :ideas-panel-position (:ideas-panel-position ui-prefs))
-                  (contains? ui-prefs :ideas-panel-collapsed?)
-                  (assoc :ideas-panel-collapsed? (:ideas-panel-collapsed? ui-prefs)))
-         :effects []})
-
       ;; --- Feed View Controls & Tag Filter ---
       :ui/toggle-ideas-panel-collapsed
-      (apply-ideas-panel-pref state {:collapsed? (not (:ideas-panel-collapsed? state))} now)
+      (apply-panel-pref state {:ideas-collapsed? (not (:ideas-panel-collapsed? state))} now)
+
+      :ui/toggle-habits-panel-collapsed
+      (apply-panel-pref state {:habits-collapsed? (not (:habits-panel-collapsed? state))} now)
 
       :ui/toggle-ideas-panel-position
-      (apply-ideas-panel-pref state
-                              {:position (if (= (:ideas-panel-position state) :left) :right :left)}
-                              now)
+      (apply-panel-pref state
+                        {:position (if (= (:ideas-panel-position state) :left) :right :left)}
+                        now)
 
       :ui/set-ideas-panel-position
       (let [[pos] args]
-        (apply-ideas-panel-pref state {:position pos} now))
+        (apply-panel-pref state {:position pos} now))
 
       :ui/toggle-hide-completed
       (let [next-val (not (:hide-completed? state))]
@@ -1343,6 +1849,15 @@
          :effects [[:effect/sync-ideas {:immediate? true}]]}
         {:state state :effects []})
 
+      :ui/undo-delete-habit
+      (if-let [deleted (:last-deleted-habit state)]
+        {:state (assoc state
+                       :habits (model/sort-habits (conj (:habits state) deleted))
+                       :last-deleted-habit nil
+                       :toast nil)
+         :effects [[:effect/sync-habits {:immediate? true}]]}
+        {:state state :effects []})
+
       :ui/undo-move-to-ideas
       (if-let [{:keys [entry idea-id]} (:last-moved-to-ideas state)]
         {:state (assoc state
@@ -1413,16 +1928,20 @@
           ;; Never steal focus while typing in a pinned editor, while dragging, or while composing
           (or (:editing-pinned? state)
               (:editing-idea-pinned? state)
+              (:editing-habit-pinned? state)
               (some? (:dragging-id state))
               (some? (:dragging-idea-id state))
+              (some? (:dragging-habit-id state))
               (some? (:composer state))
               (some? (:idea-composer state))
+              (some? (:habit-composer state))
               (:android-mode? state))
           {:state state :effects []}
 
           (and (= (:editing-id state) id)
                (= (:editing-occ-key state) eff-occ)
-               (nil? (:editing-idea-id state)))
+               (nil? (:editing-idea-id state))
+               (nil? (:editing-habit-id state)))
           {:state state :effects []}
 
           :else
@@ -1432,12 +1951,15 @@
                          :editing-pinned? false
                          :editing-idea-id nil
                          :editing-idea-pinned? false
+                         :editing-habit-id nil
+                         :editing-habit-pinned? false
                          :open-dropdown nil
                          :entry-tag-input ""
                          :idea-tag-input ""
                          :tag-filter-open? false
                          :dirty? false
-                         :ideas-dirty? false)
+                         :ideas-dirty? false
+                         :habits-dirty? false)
            :effects (flush-dirty-effects state)}))
 
       :entry/hover-leave
@@ -1459,7 +1981,8 @@
             pin? (boolean (:android-mode? state))]
         (if (and (= (:editing-id state) id)
                  (= (:editing-occ-key state) eff-occ)
-                 (nil? (:editing-idea-id state)))
+                 (nil? (:editing-idea-id state))
+                 (nil? (:editing-habit-id state)))
           {:state (assoc state :editing-pinned? pin? :tag-filter-open? false :active-mobile-pane :stream) :effects []}
           {:state (assoc state
                          :editing-id id
@@ -1467,20 +1990,25 @@
                          :editing-pinned? pin?
                          :editing-idea-id nil
                          :editing-idea-pinned? false
+                         :editing-habit-id nil
+                         :editing-habit-pinned? false
                          :open-dropdown nil
                          :entry-tag-input ""
                          :idea-tag-input ""
                          :composer nil
                          :idea-composer nil
+                         :habit-composer nil
                          :tag-filter-open? false
                          :active-mobile-pane :stream
                          :dirty? false
-                         :ideas-dirty? false)
+                         :ideas-dirty? false
+                         :habits-dirty? false)
            :effects (flush-dirty-effects state)}))
 
       :entry/close-editor
       (if (and (nil? (:editing-id state))
                (nil? (:editing-idea-id state))
+               (nil? (:editing-habit-id state))
                (not (:tag-filter-open? state))
                (nil? (:open-dropdown state)))
         {:state state :effects []}
@@ -1490,13 +2018,16 @@
                        :editing-pinned? false
                        :editing-idea-id nil
                        :editing-idea-pinned? false
+                       :editing-habit-id nil
+                       :editing-habit-pinned? false
                        :open-dropdown nil
                        :entry-tag-input ""
                        :idea-tag-input ""
                        :tag-filter-open? false
                        :color-picker-tag nil
                        :dirty? false
-                       :ideas-dirty? false)
+                       :ideas-dirty? false
+                       :habits-dirty? false)
          :effects (flush-dirty-effects state)})
 
       :entry/editor-keydown

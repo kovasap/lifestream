@@ -1,12 +1,14 @@
 package com.lifestream.app.notifications
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -25,17 +27,25 @@ class SyncWorker(
         if (repo.storageMode != "google") return Result.success()
 
         val token = GoogleAuthManager.getAccessTokenSilently(applicationContext)
-            ?: return Result.success()
+        if (token == null) {
+            // If we have pending offline edits and Play Services transiently failed on reconnect,
+            // retry with backoff instead of silently dropping the upload job.
+            return if (repo.hasPendingLocalChanges() && runAttemptCount < 4) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
+        }
 
         return try {
             // Both DIR_PUSH and DIR_PULL run 3-way merge-aware sync under the shared Mutex:
-            // - Pending local changes (e.g. widget/notification task completion) are merged with
-            //   remote changes before writing so desktop edits are never overwritten.
+            // - Pending local changes (app, widget, or notification edits made offline) are
+            //   3-way merged with remote changes before writing so neither side's edits are lost.
             // - Clean pulls fetch fresh remote updates and refresh cache, widgets, and notifications.
             repo.syncAllWithGoogle(token, broadcastIfChanged = true)
             Result.success()
         } catch (_: Exception) {
-            Result.retry()
+            if (runAttemptCount < 6) Result.retry() else Result.failure()
         }
     }
 
@@ -55,6 +65,7 @@ class SyncWorker(
         fun schedulePeriodicSync(context: Context) {
             val req = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(networkConstraints())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .setInputData(workDataOf(KEY_DIRECTION to DIR_PULL))
                 .build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -67,6 +78,8 @@ class SyncWorker(
         fun enqueueImmediateUpload(context: Context) {
             val req = OneTimeWorkRequestBuilder<SyncWorker>()
                 .setConstraints(networkConstraints())
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .setInputData(workDataOf(KEY_DIRECTION to DIR_PUSH))
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
@@ -79,6 +92,8 @@ class SyncWorker(
         fun enqueueImmediatePull(context: Context) {
             val req = OneTimeWorkRequestBuilder<SyncWorker>()
                 .setConstraints(networkConstraints())
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .setInputData(workDataOf(KEY_DIRECTION to DIR_PULL))
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(

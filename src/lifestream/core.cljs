@@ -97,7 +97,10 @@
              (and (= k "Escape") (:idea-composer @state))
              (dispatch! [[:idea/composer-cancel]])
 
-             (and (= k "Escape") (or (:editing-id @state) (:editing-idea-id @state)))
+             (and (= k "Escape") (:habit-composer @state))
+             (dispatch! [[:habit/composer-cancel]])
+
+             (and (= k "Escape") (or (:editing-id @state) (:editing-idea-id @state) (:editing-habit-id @state)))
              (dispatch! [[:entry/close-editor]])
 
              (and (not (editable-target? (.-target ev)))
@@ -244,6 +247,9 @@
                       :hide-completed? (:hide-completed? prefs)
                       :ideas-panel-position (:ideas-panel-position prefs)
                       :ideas-panel-collapsed? (:ideas-panel-collapsed? prefs)
+                      :habits-panel-collapsed? (if (contains? prefs :habits-panel-collapsed?)
+                                                 (:habits-panel-collapsed? prefs)
+                                                 true)
                       :android-mode? android?
                       :offline? (false? (.-onLine js/navigator))
                       :tag-mru tag-mru

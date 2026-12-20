@@ -36,10 +36,12 @@ class AspirationalWidgetProvider : AppWidgetProvider() {
     ) {
         SyncWorker.schedulePeriodicSync(context)
         val repo = LifestreamRepository(context)
-        if (repo.storageMode == "google" &&
-            System.currentTimeMillis() - repo.lastSyncMillis > 5 * 60 * 1000L
-        ) {
-            SyncWorker.enqueueImmediatePull(context)
+        if (repo.storageMode == "google") {
+            if (repo.hasPendingLocalChanges()) {
+                SyncWorker.enqueueImmediateUpload(context)
+            } else if (System.currentTimeMillis() - repo.lastSyncMillis > 60_000L) {
+                SyncWorker.enqueueImmediatePull(context)
+            }
         }
         for (appWidgetId in appWidgetIds) {
             updateWidget(context, appWidgetManager, appWidgetId)
@@ -150,11 +152,11 @@ class AspirationalWidgetProvider : AppWidgetProvider() {
             val component = ComponentName(context, AspirationalWidgetProvider::class.java)
             val ids = manager.getAppWidgetIds(component)
             if (ids.isNotEmpty()) {
-                @Suppress("DEPRECATION")
-                manager.notifyAppWidgetViewDataChanged(ids, R.id.aspirational_widget_list)
                 for (id in ids) {
                     updateWidget(context, manager, id)
                 }
+                @Suppress("DEPRECATION")
+                manager.notifyAppWidgetViewDataChanged(ids, R.id.aspirational_widget_list)
             }
         }
     }
