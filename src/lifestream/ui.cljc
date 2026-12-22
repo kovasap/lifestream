@@ -101,6 +101,11 @@
    [:path {:d "M12.5 8h-9M7 4.5L3.5 8 7 11.5"
            :stroke "currentColor" :stroke-width "1.5" :stroke-linecap "round" :stroke-linejoin "round"}]])
 
+(defn- icon-check []
+  [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
+   [:path {:d "M3 8.5l3.2 3.2L13 4.8"
+           :stroke "currentColor" :stroke-width "1.6" :stroke-linecap "round" :stroke-linejoin "round"}]])
+
 (defn- icon-check-stop []
   [:svg.icon.icon-sm {:viewBox "0 0 16 16" :fill "none" :aria-hidden "true"}
    [:path {:d "M2.75 8.5l2.75 2.75L11 5.75M13.25 4v8"
@@ -1820,18 +1825,62 @@
                :title "Move idea down"
                :on {:click [[:event/stop-propagation] [:idea/move-direction id :down]]}}
               (icon-arrow-down)]])]
-         [:button.btn.btn-ghost.btn-sm
+         [:button.btn.btn-secondary.btn-sm.btn-idea-done
           {:type "button"
-           :on {:click [[:event/stop-propagation] [:entry/close-editor]]}}
-          "Done"]]])]))
+           :title "Mark idea as done"
+           :on {:click [[:event/stop-propagation] [:idea/toggle-done id]]}}
+          (icon-check)
+          [:span "Done"]]]])]))
+
+(defn- done-idea-card
+  [idea {:keys [read-only? active-tags tag-colors]}]
+  (let [{:keys [id text size tags]} idea
+        sz (model/normalize-idea-size size)
+        size-cls (str "size-" (name sz))]
+    [:div.done-idea-card
+     {:replicant/key id
+      :class [size-cls]}
+     [:span.idea-size-badge
+      {:class size-cls
+       :title (str "Size: " (get model/idea-size-labels sz))}
+      (get model/idea-size-short-labels sz)]
+     [:div.done-idea-content
+      [:div.done-idea-text
+       (if (str/blank? text) "(Empty idea)" text)]
+      (when (seq tags)
+        [:div.entry-meta-badges
+         (for [tag tags]
+           [:button.tag-chip
+            {:replicant/key tag
+             :type "button"
+             :class [(tag-color-class tag tag-colors)
+                     (when (contains? active-tags tag) "is-active")]
+             :title (str "Filter by " tag)
+             :on {:click [[:event/stop-propagation] [:ui/toggle-tag-filter tag]]}}
+            tag])])]
+     (when-not read-only?
+       [:div.done-idea-actions
+        [:button.btn.btn-ghost.btn-xs.done-idea-restore-btn
+         {:type "button"
+          :title "Restore to Aspirational"
+          :on {:click [[:event/stop-propagation] [:idea/toggle-done id]]}}
+         "Restore"]
+        [:button.icon-btn.btn-xs
+         {:type "button"
+          :title "Delete idea"
+          :aria-label "Delete done idea"
+          :on {:click [[:event/stop-propagation] [:idea/delete id]]}}
+         (icon-trash)]])]))
 
 (defn- aspirational-panel [state mru-tags read-only?]
   (let [{:keys [ideas active-tags editing-idea-id dragging-id dragging-idea-id
                 drag-over-idea-id drag-over-ideas-panel? idea-composer
                 tag-colors idea-tag-input open-dropdown today android-mode?
-                ideas-panel-position ideas-panel-collapsed?]} state
+                ideas-panel-position ideas-panel-collapsed? done-ideas-expanded?]} state
         visible (model/visible-ideas ideas {:active-tags active-tags})
-        total (count visible)
+        active-ideas (vec (remove :completed visible))
+        done-ideas (vec (filter :completed visible))
+        total (count active-ideas)
         pos (model/normalize-ideas-panel-position ideas-panel-position)
         on-left? (= pos :left)
         collapsed? (and (not android-mode?) (boolean ideas-panel-collapsed?))
@@ -1902,11 +1951,8 @@
         (when (and idea-composer (not read-only?))
           (idea-composer-card idea-composer mru-tags tag-colors open-dropdown))
 
-        (if (empty? visible)
-          [:div.ideas-empty
-           (if (seq active-tags)
-             "No aspirational ideas match the selected tags."
-             "Collect dateless project ideas here. Drag any entry over from your stream or click + Idea.")]
+        (cond
+          (seq active-ideas)
           [:div.ideas-stack
            (map-indexed
             (fn [idx idea]
@@ -1922,7 +1968,30 @@
                                :idea-tag-input idea-tag-input
                                :open-dropdown open-dropdown
                                :today today}))
-            visible)])])]))
+            active-ideas)]
+
+          (empty? done-ideas)
+          [:div.ideas-empty
+           (if (seq active-tags)
+             "No aspirational ideas match the selected tags."
+             "Collect dateless project ideas here. Drag any entry over from your stream or click + Idea.")])
+
+        (when (seq done-ideas)
+          [:div.done-ideas-section
+           {:class (when done-ideas-expanded? "is-expanded")}
+           [:button.done-ideas-toggle
+            {:type "button"
+             :aria-expanded (boolean done-ideas-expanded?)
+             :on {:click [[:event/stop-propagation] [:ui/toggle-done-ideas]]}}
+            (if done-ideas-expanded? (icon-chevron-down) (icon-chevron-right))
+            [:span.done-ideas-label "Done ideas"]
+            [:span.done-ideas-count (str (count done-ideas))]]
+           (when done-ideas-expanded?
+             [:div.done-ideas-list
+              (for [idea done-ideas]
+                (done-idea-card idea {:read-only? read-only?
+                                      :active-tags active-tags
+                                      :tag-colors tag-colors}))])])])]))
 
 ;; --- Habit Stack Panel (Clamped to Bottom on Same Side as Aspirational, Collapsed by Default) ---
 
@@ -2224,6 +2293,11 @@
        [:button.toast-action
         {:type "button"
          :on {:click [[:event/stop-propagation] [:ui/undo-delete-idea]]}}
+        "Undo"])
+     (when-let [idea-id (:undo-toggle-done-idea-id toast)]
+       [:button.toast-action
+        {:type "button"
+         :on {:click [[:event/stop-propagation] [:idea/toggle-done idea-id]]}}
         "Undo"])
      (when (:undo-delete-habit? toast)
        [:button.toast-action

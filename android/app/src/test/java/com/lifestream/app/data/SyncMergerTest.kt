@@ -81,17 +81,23 @@ class SyncMergerTest {
 
     @Test
     fun mergesAspirationalIdeasAcrossDevices() {
-        val i1 = Idea(id = "i1", text = "Kayak", size = IdeaSize.LARGE, order = 0.0, updatedAt = "2026-12-15T08:00:00Z")
-        val i2 = Idea(id = "i2", text = "Coffee", size = IdeaSize.SMALL, order = 1.0, updatedAt = "2026-12-15T08:00:00Z")
+        val i1 = Idea(id = "i1", text = "Kayak", size = IdeaSize.LARGE, order = 0.0, updatedAt = "2026-12-15T08:00:00Z", completed = false)
+        val i2 = Idea(id = "i2", text = "Coffee", size = IdeaSize.SMALL, order = 1.0, updatedAt = "2026-12-15T08:00:00Z", completed = false)
         val base = listOf(i1, i2)
 
-        val remote = listOf(i1.copy(size = IdeaSize.XL, updatedAt = "2026-12-15T09:00:00Z"), i2)
+        val remote = listOf(i1.copy(size = IdeaSize.XL, completed = true, updatedAt = "2026-12-15T09:00:00Z"), i2)
         val local = listOf(i1, i2.copy(text = "Roast espresso", updatedAt = "2026-12-15T09:05:00Z"))
 
         val merged = SyncMerger.mergeIdeas(base, local, remote).associateBy { it.id }
         assertEquals(IdeaSize.XL, merged["i1"]!!.size)
+        assertEquals(true, merged["i1"]!!.completed)
         assertEquals("Roast espresso", merged["i2"]!!.text)
+        assertEquals(false, merged["i2"]!!.completed)
         assertFalse(SyncMerger.sameIdeaListContent(local, merged.values.toList()))
+
+        val roundTrip = Idea.rowsToIdeas(Idea.ideasToRows(merged.values.toList())).associateBy { it.id }
+        assertEquals(true, roundTrip["i1"]!!.completed)
+        assertEquals(false, roundTrip["i2"]!!.completed)
     }
 
     @Test

@@ -33,7 +33,8 @@ data class Idea(
     val tags: List<String> = emptyList(),
     val order: Double = 0.0,
     val createdAt: String = Instant.now().toString(),
-    val updatedAt: String = createdAt
+    val updatedAt: String = createdAt,
+    val completed: Boolean = false
 ) {
     fun toJson(): JSONObject {
         return JSONObject().apply {
@@ -42,6 +43,7 @@ data class Idea(
             put("size", size.wireName)
             put("tags", JSONArray(Entry.normalizeTags(tags)))
             put("order", order)
+            put("completed", completed)
             put("createdAt", createdAt)
             put("updatedAt", updatedAt)
         }
@@ -56,13 +58,14 @@ data class Idea(
             orderStr,
             id,
             createdAt,
-            updatedAt
+            updatedAt,
+            if (completed) "TRUE" else "FALSE"
         )
     }
 
     companion object {
         val SHEET_HEADERS = listOf(
-            "text", "size", "tags", "order", "id", "created_at", "updated_at"
+            "text", "size", "tags", "order", "id", "created_at", "updated_at", "completed"
         )
 
         fun fromJson(obj: JSONObject): Idea {
@@ -86,7 +89,8 @@ data class Idea(
                 tags = Entry.normalizeTags(tagsList),
                 order = obj.optDouble("order", 0.0).let { if (it.isNaN()) 0.0 else it },
                 createdAt = created,
-                updatedAt = updated
+                updatedAt = updated,
+                completed = obj.optBoolean("completed", false)
             )
         }
 
@@ -141,6 +145,7 @@ data class Idea(
             val orderStr = col("order").trim()
             val createdStr = col("created_at").trim()
             val updatedStr = col("updated_at").trim()
+            val completedStr = col("completed").trim().lowercase(Locale.US)
 
             if (id.isEmpty() && textStr.isBlank() && sizeStr.isEmpty()) {
                 return null
@@ -157,7 +162,8 @@ data class Idea(
                 tags = Entry.parseTagsCsv(tagsStr),
                 order = orderStr.toDoubleOrNull() ?: rowIdx.toDouble(),
                 createdAt = created,
-                updatedAt = updated
+                updatedAt = updated,
+                completed = completedStr in setOf("true", "1", "yes", "x", "done")
             )
         }
 

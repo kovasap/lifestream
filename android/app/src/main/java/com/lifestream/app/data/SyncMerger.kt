@@ -114,14 +114,16 @@ object SyncMerger {
         val text: String,
         val size: IdeaSize,
         val tags: List<String>,
-        val order: Double
+        val order: Double,
+        val completed: Boolean
     )
 
     private fun ideaSig(idea: Idea): IdeaSig = IdeaSig(
         text = idea.text,
         size = idea.size,
         tags = idea.tags,
-        order = idea.order
+        order = idea.order,
+        completed = idea.completed
     )
 
     fun sameIdeaContent(a: Idea?, b: Idea?): Boolean =

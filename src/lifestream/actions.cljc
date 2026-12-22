@@ -49,6 +49,7 @@
     :hide-completed? (boolean hide-completed?)
     :ideas-panel-position (model/normalize-ideas-panel-position ideas-panel-position)
     :ideas-panel-collapsed? (boolean ideas-panel-collapsed?)
+    :done-ideas-expanded? false
     :habits-panel-collapsed? (if (some? habits-panel-collapsed?) (boolean habits-panel-collapsed?) true)
     :active-tags #{}
     :tag-filter-open? false
@@ -164,6 +165,7 @@
     :idea/add-tag
     :idea/tag-keydown
     :idea/remove-tag
+    :idea/toggle-done
     :idea/delete
     :idea/move-direction
     :idea/move-to-stream
@@ -587,6 +589,25 @@
                    #(assoc % :tags (vec (remove (fn [t] (= t tag)) (:tags %))) :updated-at now))]
       {:state (assoc state :ideas updated)
        :effects [[:effect/sync-ideas {:immediate? true}]]})
+
+    :idea/toggle-done
+    (let [[id] args
+          idea (model/find-idea (:ideas state) id)]
+      (if-not idea
+        {:state state :effects []}
+        (let [next-done? (not (boolean (:completed idea)))
+              updated (model/update-idea-by-id
+                       (:ideas state) id
+                       #(assoc % :completed next-done? :updated-at now))]
+          {:state (assoc state
+                         :ideas (model/sort-ideas updated)
+                         :editing-idea-id (when (not= (:editing-idea-id state) id) (:editing-idea-id state))
+                         :editing-idea-pinned? false
+                         :ideas-dirty? false
+                         :toast (if next-done?
+                                  {:message "Moved to Done ideas" :undo-toggle-done-idea-id id}
+                                  {:message "Restored to Aspirational"}))
+           :effects [[:effect/sync-ideas {:immediate? true}]]})))
 
     :idea/delete
     (let [[id] args
@@ -1714,6 +1735,10 @@
       ;; --- Feed View Controls & Tag Filter ---
       :ui/toggle-ideas-panel-collapsed
       (apply-panel-pref state {:ideas-collapsed? (not (:ideas-panel-collapsed? state))} now)
+
+      :ui/toggle-done-ideas
+      {:state (update state :done-ideas-expanded? not)
+       :effects []}
 
       :ui/toggle-habits-panel-collapsed
       (apply-panel-pref state {:habits-collapsed? (not (:habits-panel-collapsed? state))} now)

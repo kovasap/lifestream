@@ -31,7 +31,7 @@ private class AspirationalWidgetFactory(
 
     private fun loadIdeas() {
         val repo = LifestreamRepository(context)
-        ideas = Idea.sortIdeas(repo.loadCachedIdeas())
+        ideas = Idea.sortIdeas(repo.loadCachedIdeas().filter { !it.completed })
     }
 
     override fun onDestroy() {

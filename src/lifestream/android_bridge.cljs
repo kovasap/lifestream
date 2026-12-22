@@ -66,6 +66,7 @@
              "size" (get model/idea-size-wire (model/normalize-idea-size (:size idea)) "medium")
              "tags" (vec (or (:tags idea) []))
              "order" (or (:order idea) 0.0)
+             "completed" (boolean (:completed idea))
              "createdAt" (or (:created-at idea) "")
              "updatedAt" (or (:updated-at idea) "")})
           ideas))))
@@ -116,6 +117,7 @@
     :size (get m "size")
     :tags (get m "tags")
     :order (get m "order")
+    :completed (boolean (get m "completed"))
     :created-at (get m "createdAt")
     :updated-at (get m "updatedAt")}))
 

@@ -606,3 +606,22 @@
       (is (= 1 (count (:habits s8))))
       (is (some? (:habit-composer (:state (actions/plan-action offline-state [:habit/open-composer])))))
       (is (= signed-out (:state (actions/plan-action signed-out [:habit/open-composer])))))))
+
+(deftest aspirational-idea-done-and-collapsed-done-list-test
+  (testing "marking an aspirational idea done closes editor, persists completed flag, and toggles Done ideas section"
+    (let [i1 (model/make-idea {:id "i1" :text "Build kayak" :size :xl :order 0})
+          i2 (model/make-idea {:id "i2" :text "Roast coffee" :size :small :order 1})
+          s0 (assoc (base-state) :ideas [i1 i2] :editing-idea-id "i1")
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:idea/toggle-done "i1"])
+          {s2 :state} (actions/plan-action s1 [:ui/toggle-done-ideas])
+          {s3 :state eff3 :effects} (actions/plan-action s2 [:idea/toggle-done "i1"])]
+      (is (false? (:done-ideas-expanded? s0)))
+      (is (true? (:completed (model/find-idea (:ideas s1) "i1"))))
+      (is (false? (:completed (model/find-idea (:ideas s1) "i2"))))
+      (is (nil? (:editing-idea-id s1)))
+      (is (= "i1" (get-in s1 [:toast :undo-toggle-done-idea-id])))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff1))
+      (is (true? (:done-ideas-expanded? s2)))
+      ;; Restoring flips completed back to false and syncs
+      (is (false? (:completed (model/find-idea (:ideas s3) "i1"))))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff3)))))

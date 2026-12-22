@@ -422,13 +422,19 @@
     (is (= :xl (model/normalize-idea-size "XL")))
     (is (= :medium (model/normalize-idea-size "unknown")))
 
-    (let [ideas [(model/make-idea {:id "i1" :text "Build kayak" :size :xl :tags ["craft"] :order 0 :created-at "2026-12-01T10:00:00Z"})
-                 (model/make-idea {:id "i2" :text "Roast coffee" :size :small :tags ["cooking"] :order 1 :created-at "2026-12-01T10:01:00Z"})]
+    (let [ideas [(model/make-idea {:id "i1" :text "Build kayak" :size :xl :tags ["craft"] :order 0 :completed true :created-at "2026-12-01T10:00:00Z"})
+                 (model/make-idea {:id "i2" :text "Roast coffee" :size :small :tags ["cooking"] :order 1 :completed false :created-at "2026-12-01T10:01:00Z"})]
           rows (model/ideas->rows ideas)
-          parsed (model/rows->ideas rows)]
+          parsed (model/rows->ideas rows)
+          legacy-rows [["text" "size" "tags" "order" "id" "created_at" "updated_at"]
+                       ["Legacy idea" "medium" "" "0" "i-leg" "2026-12-01T10:00:00Z" "2026-12-01T10:00:00Z"]]
+          parsed-legacy (model/rows->ideas legacy-rows)]
       (is (= model/ideas-sheet-headers (first rows)))
       (is (= "XL" (second (second rows))))
-      (is (= (model/sort-ideas ideas) parsed))))
+      (is (= (model/sort-ideas ideas) parsed))
+      (is (true? (:completed (first parsed))))
+      (is (false? (:completed (second parsed))))
+      (is (false? (:completed (first parsed-legacy))))))
 
   (testing "manual reordering and entry <-> idea conversion"
     (let [ideas [(model/make-idea {:id "i1" :text "First" :size :small :order 0})

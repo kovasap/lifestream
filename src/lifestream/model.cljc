@@ -43,7 +43,7 @@
       :medium)))
 
 (def ideas-sheet-headers
-  ["text" "size" "tags" "order" "id" "created_at" "updated_at"])
+  ["text" "size" "tags" "order" "id" "created_at" "updated_at" "completed"])
 
 (def habits-sheet-headers
   ["trigger" "actions" "order" "id" "created_at" "updated_at" "timing"])
@@ -1647,13 +1647,14 @@
 ;; --- Aspirational Project Ideas (Separate Sheet Tab, Dateless, Manually Ordered, Sized) ---
 
 (defn make-idea
-  [{:keys [id text size tags order created-at updated-at]}]
+  [{:keys [id text size tags order completed created-at updated-at]}]
   (let [now (or created-at (dates/now-iso))]
     {:id (if (and (string? id) (not (str/blank? id))) id (str "idea-" (new-id)))
      :text (if (string? text) text "")
      :size (normalize-idea-size size)
      :tags (normalize-tags tags)
      :order (parse-order order)
+     :completed (boolean completed)
      :created-at now
      :updated-at (or updated-at now)}))
 
@@ -1707,18 +1708,23 @@
        sorted))))
 
 (defn reorder-idea-direction
-  "Moves aspirational idea `idea-id` :up or :down by one position."
+  "Moves aspirational idea `idea-id` :up or :down by one position among peers with the same completed status."
   ([ideas idea-id direction] (reorder-idea-direction ideas idea-id direction (dates/now-iso)))
   ([ideas idea-id direction now]
    (let [sorted (sort-ideas ideas)
-         idx (first (keep-indexed (fn [i item] (when (= (:id item) idea-id) i)) sorted))
-         swap-idx (case direction
-                    :up (when (and idx (> idx 0)) (dec idx))
-                    :down (when (and idx (< idx (dec (count sorted)))) (inc idx))
-                    nil)]
-     (if (nil? swap-idx)
+         target-item (find-idea sorted idea-id)]
+     (if-not target-item
        sorted
-       (reorder-idea-to-target sorted idea-id (:id (nth sorted swap-idx)) now)))))
+       (let [done? (boolean (:completed target-item))
+             peers (vec (filter #(= (boolean (:completed %)) done?) sorted))
+             idx (first (keep-indexed (fn [i item] (when (= (:id item) idea-id) i)) peers))
+             swap-idx (case direction
+                        :up (when (and idx (> idx 0)) (dec idx))
+                        :down (when (and idx (< idx (dec (count peers)))) (inc idx))
+                        nil)]
+         (if (nil? swap-idx)
+           sorted
+           (reorder-idea-to-target sorted idea-id (:id (nth peers swap-idx)) now)))))))
 
 (defn insert-idea-at-target
   "Inserts a new `idea` at `target-id`'s position (or appends at end if `target-id` is nil/not found)."
@@ -1768,7 +1774,8 @@
    (format-order-cell (:order idea))
    (str (:id idea))
    (or (:created-at idea) "")
-   (or (:updated-at idea) "")])
+   (or (:updated-at idea) "")
+   (if (:completed idea) "TRUE" "FALSE")])
 
 (defn ideas->rows
   "Converts aspirational ideas into a 2D vector of strings with the canonical header row first."
@@ -1797,7 +1804,8 @@
            tags-str (get-col "tags")
            order-str (str/trim (get-col "order"))
            created-str (str/trim (get-col "created_at"))
-           updated-str (str/trim (get-col "updated_at"))]
+           updated-str (str/trim (get-col "updated_at"))
+           completed-str (str/trim (get-col "completed"))]
        (when (not (and (str/blank? id) (str/blank? text-str) (str/blank? size-str)))
          (let [now (dates/now-iso)]
            {:id (if (str/blank? id) (str "idea-row-" row-idx "-" (new-id)) id)
@@ -1805,6 +1813,7 @@
             :size (normalize-idea-size size-str)
             :tags (normalize-tags tags-str)
             :order (if (str/blank? order-str) (double row-idx) (parse-order order-str))
+            :completed (parse-bool completed-str)
             :created-at (if (str/blank? created-str) now created-str)
             :updated-at (if (str/blank? updated-str) (if (str/blank? created-str) now created-str) updated-str)}))))))
 
@@ -1949,7 +1958,8 @@
   [(or (:text idea) "")
    (normalize-idea-size (:size idea))
    (vec (or (:tags idea) []))
-   (double (or (:order idea) 0.0))])
+   (double (or (:order idea) 0.0))
+   (boolean (:completed idea))])
 
 (defn- idea-same-content? [a b]
   (and (some? a)

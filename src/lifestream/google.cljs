@@ -7,7 +7,7 @@
 (def ^:private default-sheet-title "Entries")
 (def ^:private last-col "L")
 (def ^:private default-ideas-sheet-title "Aspirational")
-(def ^:private ideas-last-col "G")
+(def ^:private ideas-last-col "H")
 (def ^:private default-habits-sheet-title "Habit Stacks")
 (def ^:private habits-last-col "G")
 (def ^:private default-settings-sheet-title "Settings")
@@ -367,7 +367,7 @@
                     :gridProperties {:frozenRowCount 1}}
        :fields "gridProperties.frozenRowCount"}}
      {:repeatCell
-      {:range (grid 0 1 0 7)
+      {:range (grid 0 1 0 8)
        :cell {:userEnteredFormat
               {:backgroundColor {:red 0.961 :green 0.945 :blue 0.984}
                :textFormat {:bold true
@@ -378,7 +378,7 @@
                                   :color {:red 0.80 :green 0.82 :blue 0.85}}}}}
        :fields "userEnteredFormat(backgroundColor,textFormat,verticalAlignment,borders)"}}
      {:repeatCell
-      {:range (grid 1 nil 0 7)
+      {:range (grid 1 nil 0 8)
        :cell {:userEnteredFormat {:verticalAlignment "TOP"}}
        :fields "userEnteredFormat.verticalAlignment"}}
      {:repeatCell
@@ -399,7 +399,7 @@
        :cell {:userEnteredFormat {:wrapStrategy "WRAP"}}
        :fields "userEnteredFormat.wrapStrategy"}}
      {:repeatCell
-      {:range (grid 1 nil 3 7)
+      {:range (grid 1 nil 3 8)
        :cell {:userEnteredFormat
               {:textFormat {:foregroundColor {:red 0.45 :green 0.43 :blue 0.41}
                             :fontSize 9}}}
@@ -410,7 +410,8 @@
      (col-width-req sheet-id 3 70)
      (col-width-req sheet-id 4 180)
      (col-width-req sheet-id 5 165)
-     (col-width-req sheet-id 6 165)]))
+     (col-width-req sheet-id 6 165)
+     (col-width-req sheet-id 7 85)]))
 
 (defn apply-ideas-styling! [access-token spreadsheet-id sheet-id]
   (if (nil? sheet-id)
@@ -613,7 +614,7 @@
                     :gridProperties {:frozenRowCount 1}}
        :fields "gridProperties.frozenRowCount"}}
      {:repeatCell
-      {:range (grid 0 1 0 7)
+      {:range (grid 0 1 0 8)
        :cell {:userEnteredFormat
               {:backgroundColor {:red 0.937 :green 0.976 :blue 0.969}
                :textFormat {:bold true
@@ -624,7 +625,7 @@
                                   :color {:red 0.80 :green 0.82 :blue 0.85}}}}}
        :fields "userEnteredFormat(backgroundColor,textFormat,verticalAlignment,borders)"}}
      {:repeatCell
-      {:range (grid 1 nil 0 7)
+      {:range (grid 1 nil 0 8)
        :cell {:userEnteredFormat {:verticalAlignment "TOP"}}
        :fields "userEnteredFormat.verticalAlignment"}}
      {:repeatCell

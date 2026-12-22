@@ -376,3 +376,27 @@
     (is (= 0 (count (find-nodes composer-tree #(= :div.habits-empty (first %))))))
     ;; When both Aspirational and Habit Stack are collapsed, renders vertical rail
     (is (= 1 (count (find-nodes both-col-tree #(= :div.habits-collapsed-rail (first %))))))))
+
+(deftest aspirational-done-button-and-collapsed-done-ideas-section-test
+  (let [active (model/make-idea {:id "i-act" :text "Build kayak" :size :xl :order 0 :completed false})
+        done (model/make-idea {:id "i-done" :text "Roast coffee" :size :small :order 1 :completed true})
+        base (assoc (actions/initial-state {:today "2026-12-21"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0
+                    :ideas [active done])
+        collapsed-tree (ui/root-view (assoc base :editing-idea-id "i-act"))
+        expanded-tree (ui/root-view (assoc base :done-ideas-expanded? true))
+        done-btn (first (find-nodes collapsed-tree #(= :button.btn.btn-secondary.btn-sm.btn-idea-done (first %))))]
+    ;; Editing card shows Done button wired to [:idea/toggle-done "i-act"]
+    (is (some? done-btn))
+    (is (= [[:event/stop-propagation] [:idea/toggle-done "i-act"]]
+           (get-in (node-attrs done-btn) [:on :click])))
+    ;; Active stack only shows the active idea; Done ideas section is collapsed by default
+    (is (= 1 (count (find-nodes collapsed-tree #(= :div.idea-card (first %))))))
+    (is (= 1 (count (find-nodes collapsed-tree #(= :button.done-ideas-toggle (first %))))))
+    (is (= 0 (count (find-nodes collapsed-tree #(= :div.done-idea-card (first %))))))
+    ;; Expanding Done ideas reveals the completed idea with a Restore button
+    (is (= 1 (count (find-nodes expanded-tree #(= :div.done-idea-card (first %))))))
+    (is (= 1 (count (find-nodes expanded-tree #(= :button.btn.btn-ghost.btn-xs.done-idea-restore-btn (first %))))))))

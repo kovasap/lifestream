@@ -43,7 +43,7 @@ object GoogleSheetsClient {
     private const val DEFAULT_SHEET_TITLE = "Entries"
     private const val LAST_COL = "L"
     private const val DEFAULT_IDEAS_SHEET_TITLE = "Aspirational"
-    private const val IDEAS_LAST_COL = "G"
+    private const val IDEAS_LAST_COL = "H"
     private const val DEFAULT_HABITS_SHEET_TITLE = "Habit Stacks"
     private const val HABITS_LAST_COL = "G"
     private const val DEFAULT_SETTINGS_SHEET_TITLE = "Settings"
@@ -397,7 +397,7 @@ object GoogleSheetsClient {
             JSONObject().put(
                 "repeatCell",
                 JSONObject()
-                    .put("range", gridRange(sheetId, 0, 1, 0, 7))
+                    .put("range", gridRange(sheetId, 0, 1, 0, 8))
                     .put(
                         "cell",
                         JSONObject().put(
@@ -421,7 +421,7 @@ object GoogleSheetsClient {
             JSONObject().put(
                 "repeatCell",
                 JSONObject()
-                    .put("range", gridRange(sheetId, 1, null, 0, 7))
+                    .put("range", gridRange(sheetId, 1, null, 0, 8))
                     .put("cell", JSONObject().put("userEnteredFormat", JSONObject().put("verticalAlignment", "TOP")))
                     .put("fields", "userEnteredFormat.verticalAlignment")
             )
@@ -458,7 +458,7 @@ object GoogleSheetsClient {
             JSONObject().put(
                 "repeatCell",
                 JSONObject()
-                    .put("range", gridRange(sheetId, 1, null, 3, 7))
+                    .put("range", gridRange(sheetId, 1, null, 3, 8))
                     .put(
                         "cell",
                         JSONObject().put(
@@ -474,7 +474,7 @@ object GoogleSheetsClient {
                     .put("fields", "userEnteredFormat.textFormat")
             )
         )
-        val widths = listOf(420, 100, 180, 70, 180, 165, 165)
+        val widths = listOf(420, 100, 180, 70, 180, 165, 165, 85)
         widths.forEachIndexed { idx, px -> requests.put(colWidthReq(sheetId, idx, px)) }
         try {
             val url = "https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}:batchUpdate"
@@ -568,7 +568,7 @@ object GoogleSheetsClient {
             JSONObject().put(
                 "repeatCell",
                 JSONObject()
-                    .put("range", gridRange(sheetId, 0, 1, 0, 7))
+                    .put("range", gridRange(sheetId, 0, 1, 0, 8))
                     .put(
                         "cell",
                         JSONObject().put(
