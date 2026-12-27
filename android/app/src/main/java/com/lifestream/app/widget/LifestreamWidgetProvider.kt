@@ -12,6 +12,7 @@ import android.widget.RemoteViews
 import androidx.core.content.ContextCompat
 import com.lifestream.app.R
 import com.lifestream.app.data.LifestreamRepository
+import com.lifestream.app.notifications.NotificationReceiver
 import com.lifestream.app.notifications.SyncWorker
 import com.lifestream.app.ui.MainActivity
 
@@ -81,8 +82,14 @@ class LifestreamWidgetProvider : AppWidgetProvider() {
 
             ACTION_REFRESH -> {
                 val repo = LifestreamRepository(context)
-                if (repo.storageMode == "google") {
-                    SyncWorker.enqueueImmediatePull(context)
+                if (repo.storageMode == "google" && repo.isNetworkAvailable()) {
+                    // Sync fresh sheet state first, then resend any dismissed daily/overdue notifications
+                    SyncWorker.enqueueImmediatePull(context, resendNotifications = true)
+                } else {
+                    if (repo.storageMode == "google") {
+                        SyncWorker.enqueueImmediatePull(context, resendNotifications = true)
+                    }
+                    NotificationReceiver.resendActiveTaskNotifications(context, repo.loadCachedEntries())
                 }
                 notifyDataChanged(context)
             }

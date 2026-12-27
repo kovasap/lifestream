@@ -5,6 +5,7 @@
             [lifestream.android-bridge :as android]
             [lifestream.dates :as dates]
             [lifestream.effects :as effects]
+            [lifestream.model :as model]
             [lifestream.storage :as storage]
             [lifestream.ui :as ui]))
 
@@ -71,10 +72,23 @@
        (doseq [eff effects]
          (effects/execute-effect! lifestream.core/state dispatch! eff))))))
 
+(defn- sync-header-height! []
+  (when-let [hdr (.querySelector js/document ".app-header")]
+    (let [h (.-offsetHeight hdr)]
+      (when (and (number? h) (pos? h))
+        (.setProperty (.-style (.-documentElement js/document))
+                      "--header-height"
+                      (str h "px"))))))
+
+(defn- sync-theme-attr! [theme]
+  (.setAttribute (.-documentElement js/document) "data-theme" (model/normalize-theme theme)))
+
 (defn ^:dev/after-load render! []
   (when-let [el (.getElementById js/document "app")]
     (when-let [st @state]
-      (r/render el (ui/root-view st)))))
+      (sync-theme-attr! (:theme st))
+      (r/render el (ui/root-view st))
+      (js/requestAnimationFrame sync-header-height!))))
 
 (defn- editable-target? [target]
   (when target
@@ -200,6 +214,32 @@
                (dispatch! [[:system/check-day-rollover cur-today]])))))
        60000))
 
+    ;; Reveal Stream/Aspirational switcher immediately on scroll-up (and hide while scrolling down)
+    (let [last-y (atom (max 0 (or (.-scrollY js/window) 0)))]
+      (.addEventListener
+       js/window "scroll"
+       (fn []
+         (let [st @state]
+           (when (and (= (:auth-status st) :ready)
+                      (or (:android-mode? st) (<= (.-innerWidth js/window) 960)))
+             (sync-header-height!)
+             (let [y (max 0 (or (.-scrollY js/window) 0))
+                   prev @last-y
+                   dy (- y prev)
+                   cl (.-classList (.-documentElement js/document))]
+               (reset! last-y y)
+               (cond
+                 (or (<= y 20) (< dy -3))
+                 (.remove cl "pane-switcher-hidden")
+
+                 (and (> y 64) (> dy 6))
+                 (.add cl "pane-switcher-hidden"))))))
+       #js {:passive true})
+      (.addEventListener
+       js/window "resize"
+       (fn [] (sync-header-height!))
+       #js {:passive true}))
+
     ;; Horizontal touch swipe between Main Stream and Aspirational Ideas on Android / mobile
     (let [swipe (atom nil)]
       (.addEventListener
@@ -250,6 +290,7 @@
                       :habits-panel-collapsed? (if (contains? prefs :habits-panel-collapsed?)
                                                  (:habits-panel-collapsed? prefs)
                                                  true)
+                      :theme (:theme prefs)
                       :android-mode? android?
                       :offline? (false? (.-onLine js/navigator))
                       :tag-mru tag-mru

@@ -26,6 +26,12 @@ data class ActiveTaskNotification(
     val occurrenceDate: String?
 )
 
+data class ActiveTaskAlert(
+    val entry: Entry,
+    val occurrenceDate: String,
+    val overdue: Boolean
+)
+
 /**
  * Pure notification planning logic (JVM unit-testable without Android framework mocks).
  */
@@ -33,6 +39,7 @@ object NotificationPlanner {
 
     private const val TASK_NOTIFICATION_ID_BASE = 600_000
     private const val TASK_NOTIFICATION_ID_MASK = 0x7FFF
+    private const val RECURRING_OVERDUE_LOOKBACK_DAYS = 14L
 
     fun taskNotificationId(entryId: String): Int =
         TASK_NOTIFICATION_ID_BASE + (entryId.hashCode() and TASK_NOTIFICATION_ID_MASK)
@@ -42,7 +49,8 @@ object NotificationPlanner {
 
     /**
      * Returns the set of active task notification IDs that should be purged because their
-     * corresponding task was completed (for its occurrence date if recurring) or deleted.
+     * corresponding task was completed (for its occurrence date if recurring), deleted,
+     * or rescheduled to a future date after `today`.
      */
     fun taskNotificationIdsToPurge(
         entries: List<Entry>,
@@ -56,40 +64,91 @@ object NotificationPlanner {
             .filter { it.type == EntryType.TASK }
             .groupBy { taskNotificationId(it.id) }
 
+        fun shouldPurgeEntry(entry: Entry, rawOccDate: String?): Boolean {
+            return if (entry.isRecurringTask()) {
+                val occDate = Entry.normalizeDate(rawOccDate) ?: todayIso
+                entry.isCompletedOnDate(occDate) ||
+                    occDate > todayIso ||
+                    !Entry.recurrenceMatches(entry.date, entry.recurrence, occDate)
+            } else {
+                entry.completed || (entry.date.isNotBlank() && entry.date > todayIso)
+            }
+        }
+
         val toPurge = mutableSetOf<Int>()
         for (active in activeNotifications) {
             if (!isTaskNotificationId(active.notificationId)) continue
             val entryId = active.entryId
             if (!entryId.isNullOrBlank()) {
                 val entry = byId[entryId]
-                val shouldPurge = when {
-                    entry == null || entry.type != EntryType.TASK -> true
-                    entry.isRecurringTask() -> {
-                        val occDate = Entry.normalizeDate(active.occurrenceDate) ?: todayIso
-                        entry.isCompletedOnDate(occDate)
-                    }
-                    else -> entry.completed
-                }
+                val shouldPurge = entry == null ||
+                    entry.type != EntryType.TASK ||
+                    shouldPurgeEntry(entry, active.occurrenceDate)
                 if (shouldPurge) {
                     toPurge.add(active.notificationId)
                 }
             } else {
                 // Fallback for notifications posted before entryId extras were attached
                 val candidates = tasksByNotifId[active.notificationId].orEmpty()
-                val shouldPurge = candidates.isEmpty() || candidates.all { entry ->
-                    if (entry.isRecurringTask()) {
-                        val occDate = Entry.normalizeDate(active.occurrenceDate) ?: todayIso
-                        entry.isCompletedOnDate(occDate)
-                    } else {
-                        entry.completed
-                    }
-                }
+                val shouldPurge = candidates.isEmpty() ||
+                    candidates.all { entry -> shouldPurgeEntry(entry, active.occurrenceDate) }
                 if (shouldPurge) {
                     toPurge.add(active.notificationId)
                 }
             }
         }
         return toPurge
+    }
+
+    /**
+     * Returns all open task alerts that should be surfaced as notifications for `today`:
+     * - Uncompleted non-recurring overdue tasks (`date < today`)
+     * - Uncompleted recurring tasks with a recent uncompleted occurrence in the past 14 days
+     *   (if not already due today, picks the most recent uncompleted overdue occurrence)
+     * - Uncompleted tasks due on `today` (both non-recurring and recurring)
+     * Ordered with overdue tasks first (chronologically), then today's tasks.
+     */
+    fun openDailyAndOverdueAlerts(entries: List<Entry>, today: LocalDate): List<ActiveTaskAlert> {
+        val todayIso = today.toString()
+        val overdueAlerts = mutableListOf<ActiveTaskAlert>()
+        val todayAlerts = mutableListOf<ActiveTaskAlert>()
+
+        for (e in Entry.sortEntries(entries)) {
+            if (e.type != EntryType.TASK) continue
+            if (e.isRecurringTask()) {
+                if (Entry.recurrenceMatches(e.date, e.recurrence, todayIso) &&
+                    !e.isCompletedOnDate(todayIso)
+                ) {
+                    todayAlerts.add(ActiveTaskAlert(entry = e, occurrenceDate = todayIso, overdue = false))
+                } else {
+                    // Find most recent uncompleted overdue occurrence within lookback window
+                    var d = today.minusDays(1)
+                    val earliest = today.minusDays(RECURRING_OVERDUE_LOOKBACK_DAYS)
+                    while (!d.isBefore(earliest)) {
+                        val dIso = d.toString()
+                        if (Entry.recurrenceMatches(e.date, e.recurrence, dIso) &&
+                            !e.isCompletedOnDate(dIso)
+                        ) {
+                            overdueAlerts.add(ActiveTaskAlert(entry = e, occurrenceDate = dIso, overdue = true))
+                            break
+                        }
+                        d = d.minusDays(1)
+                    }
+                }
+            } else if (!e.completed && e.date.isNotBlank()) {
+                when {
+                    e.date < todayIso -> overdueAlerts.add(
+                        ActiveTaskAlert(entry = e, occurrenceDate = e.date, overdue = true)
+                    )
+                    e.date == todayIso -> todayAlerts.add(
+                        ActiveTaskAlert(entry = e, occurrenceDate = todayIso, overdue = false)
+                    )
+                }
+            }
+        }
+
+        overdueAlerts.sortWith(compareBy<ActiveTaskAlert>({ it.occurrenceDate }, { it.entry.order }, { it.entry.id }))
+        return overdueAlerts + todayAlerts
     }
 
     fun upcomingEventAlerts(

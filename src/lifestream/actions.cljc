@@ -6,7 +6,7 @@
 (defn initial-state
   ([] (initial-state {}))
   ([{:keys [today client-id hide-completed? ideas-panel-position ideas-panel-collapsed?
-            habits-panel-collapsed? android-mode? offline? tag-mru tag-colors]}]
+            habits-panel-collapsed? theme android-mode? offline? tag-mru tag-colors]}]
    {:today (or today (dates/today-iso))
     :android-mode? (boolean android-mode?)
     :offline? (boolean offline?)
@@ -49,8 +49,11 @@
     :hide-completed? (boolean hide-completed?)
     :ideas-panel-position (model/normalize-ideas-panel-position ideas-panel-position)
     :ideas-panel-collapsed? (boolean ideas-panel-collapsed?)
+    :icebox-ideas-expanded? false
     :done-ideas-expanded? false
     :habits-panel-collapsed? (if (some? habits-panel-collapsed?) (boolean habits-panel-collapsed?) true)
+    :theme (model/normalize-theme theme)
+    :active-type nil            ;; nil | :event | :task | :observation
     :active-tags #{}
     :tag-filter-open? false
     :tag-mru (or tag-mru {})
@@ -166,6 +169,7 @@
     :idea/tag-keydown
     :idea/remove-tag
     :idea/toggle-done
+    :idea/toggle-icebox
     :idea/delete
     :idea/move-direction
     :idea/move-to-stream
@@ -229,7 +233,7 @@
     (:ideas-dirty? state) (conj [:effect/sync-ideas {:immediate? true}])
     (:habits-dirty? state) (conj [:effect/sync-habits {:immediate? true}])))
 
-(defn- apply-panel-pref [state {:keys [position ideas-collapsed? habits-collapsed?]} now]
+(defn- apply-panel-pref [state {:keys [position ideas-collapsed? habits-collapsed? theme]} now]
   (let [next-pos (if (some? position)
                    (model/normalize-ideas-panel-position position)
                    (:ideas-panel-position state))
@@ -239,6 +243,9 @@
         next-habits-col (if (some? habits-collapsed?)
                           (boolean habits-collapsed?)
                           (boolean (:habits-panel-collapsed? state)))
+        next-theme (if (some? theme)
+                     (model/normalize-theme theme)
+                     (model/normalize-theme (:theme state)))
         existing-settings (or (:sheet-settings state) {})
         next-settings (cond-> existing-settings
                         (or (some? position) (not (contains? existing-settings "ideas_panel_position")))
@@ -246,7 +253,9 @@
                         (or (some? ideas-collapsed?) (not (contains? existing-settings "ideas_panel_collapsed")))
                         (assoc "ideas_panel_collapsed" {:value (if next-ideas-col "true" "false") :updated-at now})
                         (or (some? habits-collapsed?) (not (contains? existing-settings "habits_panel_collapsed")))
-                        (assoc "habits_panel_collapsed" {:value (if next-habits-col "true" "false") :updated-at now}))
+                        (assoc "habits_panel_collapsed" {:value (if next-habits-col "true" "false") :updated-at now})
+                        (or (some? theme) (not (contains? existing-settings "theme")))
+                        (assoc "theme" {:value next-theme :updated-at now}))
         google-mode? (= (:storage-mode state) :google)
         can-sync-sheet? (and google-mode?
                              (not (model/read-only? state)))]
@@ -254,11 +263,13 @@
                    :ideas-panel-position next-pos
                    :ideas-panel-collapsed? next-ideas-col
                    :habits-panel-collapsed? next-habits-col
+                   :theme next-theme
                    :sheet-settings next-settings
                    :settings-dirty? (if google-mode? true (:settings-dirty? state)))
      :effects (cond-> [[:effect/save-prefs {:ideas-panel-position next-pos
                                             :ideas-panel-collapsed? next-ideas-col
-                                            :habits-panel-collapsed? next-habits-col}]]
+                                            :habits-panel-collapsed? next-habits-col
+                                            :theme next-theme}]]
                 google-mode? (conj [:effect/save-session {:sheet-settings next-settings
                                                           :settings-dirty? true}])
                 can-sync-sheet? (conj [:effect/sync-settings]))}))
@@ -519,6 +530,20 @@
     {:state (assoc state :editing-idea-pinned? false)
      :effects []}
 
+    :idea/hover-leave-panel
+    (if (or (nil? (:editing-idea-id state))
+            (some? (:dragging-idea-id state))
+            (:android-mode? state))
+      {:state state :effects []}
+      {:state (assoc state
+                     :editing-idea-id nil
+                     :editing-idea-pinned? false
+                     :idea-tag-input ""
+                     :open-dropdown (when (not= (:open-dropdown state) :idea-tags)
+                                      (:open-dropdown state))
+                     :ideas-dirty? false)
+       :effects (flush-dirty-effects state)})
+
     :idea/editor-keydown
     (let [[key meta-or-ctrl?] args]
       (cond
@@ -607,6 +632,25 @@
                          :toast (if next-done?
                                   {:message "Moved to Done ideas" :undo-toggle-done-idea-id id}
                                   {:message "Restored to Aspirational"}))
+           :effects [[:effect/sync-ideas {:immediate? true}]]})))
+
+    :idea/toggle-icebox
+    (let [[id] args
+          idea (model/find-idea (:ideas state) id)]
+      (if-not idea
+        {:state state :effects []}
+        (let [next-icebox? (not (boolean (:iceboxed idea)))
+              updated (model/update-idea-by-id
+                       (:ideas state) id
+                       #(assoc % :iceboxed next-icebox? :updated-at now))]
+          {:state (assoc state
+                         :ideas (model/sort-ideas updated)
+                         :editing-idea-id (when (not= (:editing-idea-id state) id) (:editing-idea-id state))
+                         :editing-idea-pinned? false
+                         :ideas-dirty? false
+                         :toast (if next-icebox?
+                                  {:message "Moved to Icebox" :undo-toggle-icebox-idea-id id}
+                                  {:message "Removed from Icebox" :undo-toggle-icebox-idea-id id}))
            :effects [[:effect/sync-ideas {:immediate? true}]]})))
 
     :idea/delete
@@ -1077,9 +1121,13 @@
           next-habits-col (if (contains? ui-prefs :habits-panel-collapsed?)
                             (:habits-panel-collapsed? ui-prefs)
                             (:habits-panel-collapsed? state))
+          next-theme (if (contains? ui-prefs :theme)
+                       (:theme ui-prefs)
+                       (model/normalize-theme (:theme state)))
           prefs-changed? (or (not= next-pos (:ideas-panel-position state))
                              (not= next-col (:ideas-panel-collapsed? state))
-                             (not= next-habits-col (:habits-panel-collapsed? state)))
+                             (not= next-habits-col (:habits-panel-collapsed? state))
+                             (not= next-theme (:theme state)))
           next-colors (model/ensure-tag-colors (concat eff-entries eff-ideas) (:tag-colors state))]
       {:state (cond-> (assoc state
                              :auth-status :ready
@@ -1094,6 +1142,7 @@
                              :ideas-panel-position next-pos
                              :ideas-panel-collapsed? next-col
                              :habits-panel-collapsed? next-habits-col
+                             :theme next-theme
                              :user-email eff-email
                              :entries eff-entries
                              :synced-entries sorted
@@ -1134,7 +1183,8 @@
                   (:settings-dirty? state) (conj [:effect/sync-settings])
                   prefs-changed? (conj [:effect/save-prefs {:ideas-panel-position next-pos
                                                             :ideas-panel-collapsed? next-col
-                                                            :habits-panel-collapsed? next-habits-col}])
+                                                            :habits-panel-collapsed? next-habits-col
+                                                            :theme next-theme}])
                   (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors])
                   (not silent?) (conj [:effect/scroll-to-today {:behavior "auto"}]))})
 
@@ -1322,11 +1372,523 @@
                 (contains? ui-prefs :ideas-panel-collapsed?)
                 (assoc :ideas-panel-collapsed? (:ideas-panel-collapsed? ui-prefs))
                 (contains? ui-prefs :habits-panel-collapsed?)
-                (assoc :habits-panel-collapsed? (:habits-panel-collapsed? ui-prefs)))
+                (assoc :habits-panel-collapsed? (:habits-panel-collapsed? ui-prefs))
+                (contains? ui-prefs :theme)
+                (assoc :theme (:theme ui-prefs)))
        :effects (if (= (:storage-mode state) :google)
                   [[:effect/save-session {:sheet-settings eff-settings
                                           :settings-dirty? false}]]
                   [])})
+
+    {:state state :effects []}))
+
+(defn- plan-import-action
+  [state action-type args now]
+  (case action-type
+    ;; --- Google Tasks Import ---
+    :gtasks/open
+    {:state (assoc state
+                   :tag-filter-open? false
+                   :tasks-import {:status :loading-lists
+                                  :lists []
+                                  :selected-list-id nil
+                                  :include-completed? false
+                                  :include-stale-recurring? false
+                                  :tasks-token nil
+                                  :error nil
+                                  :result nil})
+     :effects [(if (:android-mode? state)
+                 [:effect/android-gtasks-load-lists]
+                 [:effect/gtasks-load-lists {:client-id (:google-client-id state)
+                                             :hint (:user-email state)}])]}
+
+    :gtasks/lists-loaded
+    (let [[{:keys [lists tasks-token]}] args
+          default-id (pick-default-task-list-id lists)]
+      {:state (assoc state :tasks-import
+                     {:status :ready
+                      :lists (vec lists)
+                      :selected-list-id default-id
+                      :include-completed? (boolean (get-in state [:tasks-import :include-completed?]))
+                      :include-stale-recurring? (boolean (get-in state [:tasks-import :include-stale-recurring?]))
+                      :tasks-token tasks-token
+                      :error nil
+                      :result nil})
+       :effects []})
+
+    :gtasks/select-list
+    (let [[list-id] args]
+      {:state (assoc-in state [:tasks-import :selected-list-id] list-id)
+       :effects []})
+
+    :gtasks/toggle-include-completed
+    {:state (update-in state [:tasks-import :include-completed?] not)
+     :effects []}
+
+    :gtasks/toggle-include-stale-recurring
+    {:state (update-in state [:tasks-import :include-stale-recurring?] not)
+     :effects []}
+
+    :gtasks/run-import
+    (let [{:keys [selected-list-id lists include-completed? tasks-token]} (:tasks-import state)
+          list-name (if (= selected-list-id "__all__")
+                      "All lists"
+                      (:title (some #(when (= (:id %) selected-list-id) %) lists)))]
+      (if (str/blank? selected-list-id)
+        {:state (assoc-in state [:tasks-import :error] "Please select a Google Tasks list.")
+         :effects []}
+        {:state (assoc-in state [:tasks-import :status] :importing)
+         :effects [(if (:android-mode? state)
+                     [:effect/android-gtasks-import {:list-id selected-list-id
+                                                     :list-name list-name
+                                                     :include-completed? include-completed?}]
+                     [:effect/gtasks-import {:tasks-token tasks-token
+                                             :list-id selected-list-id
+                                             :list-name list-name
+                                             :lists lists
+                                             :include-completed? include-completed?}])]}))
+
+    :gtasks/load-takeout-file
+    (let [[file] args]
+      (if-not file
+        {:state state :effects []}
+        {:state (assoc-in state [:tasks-import :status] :importing)
+         :effects [[:effect/gtasks-read-takeout-file file]]}))
+
+    :gtasks/takeout-parsed
+    (let [[{:keys [takeout file-name]}] args
+          parsed-lists (model/extract-takeout-task-lists takeout)]
+      (if (empty? parsed-lists)
+        {:state (-> state
+                    (assoc-in [:tasks-import :status] :error)
+                    (assoc-in [:tasks-import :error] "No task lists were found in that Tasks.json file."))
+         :effects []}
+        (let [reminders-id (some #(when (= "reminders" (str/lower-case (str/trim (or (:title %) "")))) (:id %))
+                                 parsed-lists)
+              default-selected (if reminders-id
+                                 #{reminders-id}
+                                 (set (map :id parsed-lists)))]
+          {:state (assoc state :tasks-import
+                         (merge (or (:tasks-import state) {})
+                                {:status :takeout-lists
+                                 :takeout-file-name (or file-name "Tasks.json")
+                                 :takeout-lists parsed-lists
+                                 :takeout-selected-ids default-selected
+                                 :error nil}))
+           :effects []})))
+
+    :gtasks/toggle-takeout-list
+    (let [[list-id] args]
+      {:state (update-in state [:tasks-import :takeout-selected-ids]
+                         (fn [sel]
+                           (let [s (set sel)]
+                             (if (contains? s list-id)
+                               (disj s list-id)
+                               (conj s list-id)))))
+       :effects []})
+
+    :gtasks/select-all-takeout-lists
+    (let [all-ids (set (map :id (get-in state [:tasks-import :takeout-lists])))]
+      {:state (assoc-in state [:tasks-import :takeout-selected-ids] all-ids)
+       :effects []})
+
+    :gtasks/clear-takeout-lists
+    {:state (assoc-in state [:tasks-import :takeout-selected-ids] #{})
+     :effects []}
+
+    :gtasks/preview-takeout-selected
+    (let [{:keys [takeout-lists takeout-selected-ids include-completed? include-stale-recurring? takeout-file-name]} (:tasks-import state)
+          sel-ids (set takeout-selected-ids)
+          chosen-lists (vec (filter #(contains? sel-ids (:id %)) takeout-lists))
+          label (if (= 1 (count chosen-lists))
+                  (:title (first chosen-lists))
+                  (str (count chosen-lists) " lists from " (or takeout-file-name "Tasks.json")))]
+      (if (empty? chosen-lists)
+        {:state state :effects []}
+        (plan-action state [:gtasks/import-completed
+                            {:takeout {:kind "tasks#taskLists" :items chosen-lists}
+                             :list-name label
+                             :include-completed? (boolean include-completed?)
+                             :include-stale-recurring? (boolean include-stale-recurring?)
+                             :back-status :takeout-lists}])))
+
+    :gtasks/import-completed
+    (let [[{:keys [tasks takeout list-name include-completed? include-stale-recurring? back-status]}] args
+          inc-done? (if (some? include-completed?)
+                      (boolean include-completed?)
+                      (boolean (get-in state [:tasks-import :include-completed?])))
+          inc-stale? (if (some? include-stale-recurring?)
+                       (boolean include-stale-recurring?)
+                       (boolean (get-in state [:tasks-import :include-stale-recurring?])))
+          all-raw-tasks (if takeout
+                          (mapcat :items (model/extract-takeout-task-lists takeout))
+                          (or tasks []))
+          convert-fn (fn [with-stale?]
+                       (if takeout
+                         (model/convert-google-takeout-tasks takeout {:today (:today state)
+                                                                      :include-completed? inc-done?
+                                                                      :include-stale-recurring? with-stale?
+                                                                      :now now})
+                         (model/convert-google-tasks tasks {:today (:today state)
+                                                            :list-name list-name
+                                                            :include-completed? inc-done?
+                                                            :include-stale-recurring? with-stale?
+                                                            :now now})))
+          converted (convert-fn inc-stale?)
+          stale-skipped (if inc-stale?
+                          0
+                          (max 0 (- (count (convert-fn true)) (count converted))))
+          completed-scanned (count (filter #(= "completed" (:status %)) all-raw-tasks))
+          preview-items (vec
+                         (map (fn [cand]
+                                (let [existing (model/find-matching-imported-entry (:entries state) cand)
+                                      cand-rec (or (:recurrence cand) "")
+                                      existing-rec (or (:recurrence existing) "")
+                                      eff-rec (if (and existing (str/blank? cand-rec))
+                                                existing-rec
+                                                cand-rec)
+                                      gains-rec? (and existing
+                                                      (str/blank? existing-rec)
+                                                      (not (str/blank? cand-rec)))]
+                                  {:id (:id cand)
+                                   :entry cand
+                                   :selected? (or (nil? existing) gains-rec?)
+                                   :already-imported? (some? existing)
+                                   :auto-detected? (not (str/blank? cand-rec))
+                                   :recovered? (boolean (:gtask-recovered-series? cand))
+                                   :stale? (boolean (:gtask-stale-series? cand))
+                                   :recurrence eff-rec
+                                   :recurrence-modified? false}))
+                              (sort-by (juxt :date #(str/lower-case (or (:text %) ""))) converted)))]
+      {:state (assoc state :tasks-import
+                     (merge (or (:tasks-import state) {})
+                            {:status :preview
+                             :back-status (or back-status :ready)
+                             :list-name list-name
+                             :preview-items preview-items
+                             :completed-scanned completed-scanned
+                             :stale-skipped-count stale-skipped
+                             :raw-count (count all-raw-tasks)
+                             :error nil}))
+       :effects []})
+
+    :gtasks/toggle-preview-item
+    (let [[item-id] args]
+      {:state (update-in state [:tasks-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (update it :selected? not)
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gtasks/set-preview-recurrence
+    (let [[item-id mode] args]
+      {:state (update-in state [:tasks-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (let [anchor (or (get-in it [:entry :date]) (:today state))
+                                           new-rec (resolve-recurrence-mode (:recurrence it) mode anchor)]
+                                       (assoc it
+                                              :recurrence new-rec
+                                              :recurrence-modified? true
+                                              :selected? true))
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gtasks/update-preview-custom-recurrence
+    (let [[item-id field val] args]
+      {:state (update-in state [:tasks-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (let [anchor (or (get-in it [:entry :date]) (:today state))
+                                           new-rec (apply-custom-recurrence-edit (:recurrence it) anchor field val)]
+                                       (assoc it
+                                              :recurrence new-rec
+                                              :recurrence-modified? true
+                                              :selected? true))
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gtasks/toggle-preview-day
+    (let [[item-id day-key] args]
+      {:state (update-in state [:tasks-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (let [curr-days (dates/parse-recurrence-days (:recurrence it))
+                                           next-days (if (contains? curr-days day-key)
+                                                       (disj curr-days day-key)
+                                                       (conj curr-days day-key))
+                                           new-rec (dates/format-recurrence-days next-days)]
+                                       (assoc it
+                                              :recurrence new-rec
+                                              :recurrence-modified? true
+                                              :selected? true))
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gtasks/back-to-lists
+    (let [curr-status (get-in state [:tasks-import :status])
+          back-status (get-in state [:tasks-import :back-status])
+          target (if (and (= curr-status :preview) (= back-status :takeout-lists))
+                   :takeout-lists
+                   :ready)]
+      {:state (assoc-in state [:tasks-import :status] target)
+       :effects []})
+
+    :gtasks/confirm-import
+    (let [items (get-in state [:tasks-import :preview-items])
+          chosen (->> items
+                      (filter :selected?)
+                      (mapv (fn [{:keys [entry recurrence recurrence-modified?]}]
+                              (cond-> (assoc entry :recurrence (or recurrence ""))
+                                recurrence-modified? (assoc :force-recurrence? true)))))
+          {:keys [entries imported-count updated-count skipped-count recurring-count]}
+          (model/merge-imported-tasks (:entries state) chosen)
+          next-colors (model/ensure-tag-colors entries (:tag-colors state))
+          msg (cond
+                (and (zero? imported-count) (pos? updated-count))
+                (str "Updated " updated-count " task" (when (not= updated-count 1) "s")
+                     (when (pos? recurring-count)
+                       (str " (" recurring-count " repeating)")))
+
+                :else
+                (str "Imported " imported-count " task" (when (not= imported-count 1) "s")
+                     (when (pos? recurring-count)
+                       (str " (" recurring-count " repeating)"))
+                     (when (pos? updated-count)
+                       (str " · " updated-count " updated"))
+                     (when (pos? skipped-count)
+                       (str " · " skipped-count " already imported"))))]
+      {:state (assoc state
+                     :entries entries
+                     :tag-colors next-colors
+                     :tasks-import nil
+                     :toast {:message msg})
+       :effects (cond-> []
+                  (not= entries (:entries state)) (conj [:effect/sync-entries {:immediate? true}])
+                  (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors]))})
+
+    :gtasks/error
+    (let [[message] args]
+      {:state (if (:tasks-import state)
+                (-> state
+                    (assoc-in [:tasks-import :status] :error)
+                    (assoc-in [:tasks-import :error] message))
+                state)
+       :effects []})
+
+    :gtasks/close
+    {:state (assoc state :tasks-import nil)
+     :effects []}
+
+    ;; --- Google Calendar Import ---
+    :gcal/open
+    {:state (assoc state
+                   :tag-filter-open? false
+                   :tasks-import nil
+                   :calendar-import {:status :loading-calendars
+                                     :calendars []
+                                     :selected-calendar-id nil
+                                     :range "upcoming"
+                                     :calendar-token nil
+                                     :error nil})
+     :effects [(if (:android-mode? state)
+                 [:effect/android-gcal-load-calendars]
+                 [:effect/gcal-load-calendars {:client-id (:google-client-id state)
+                                               :hint (:user-email state)}])]}
+
+    :gcal/calendars-loaded
+    (let [[{:keys [calendars calendar-token]}] args
+          default-id (pick-default-calendar-id calendars)]
+      {:state (assoc state :calendar-import
+                     {:status :ready
+                      :calendars (vec calendars)
+                      :selected-calendar-id default-id
+                      :range (or (get-in state [:calendar-import :range]) "upcoming")
+                      :calendar-token calendar-token
+                      :error nil})
+       :effects []})
+
+    :gcal/select-calendar
+    (let [[cal-id] args]
+      {:state (assoc-in state [:calendar-import :selected-calendar-id] cal-id)
+       :effects []})
+
+    :gcal/select-range
+    (let [[range-key] args]
+      {:state (assoc-in state [:calendar-import :range] range-key)
+       :effects []})
+
+    :gcal/run-import
+    (let [{:keys [selected-calendar-id calendars range calendar-token]} (:calendar-import state)
+          cal-name (:summary (some #(when (= (:id %) selected-calendar-id) %) calendars))
+          min-date (calendar-range->min-date (:today state) range)]
+      (if (str/blank? selected-calendar-id)
+        {:state (assoc-in state [:calendar-import :error] "Please select a Google Calendar.")
+         :effects []}
+        {:state (assoc-in state [:calendar-import :status] :importing)
+         :effects [(if (:android-mode? state)
+                     [:effect/android-gcal-import {:calendar-id selected-calendar-id
+                                                   :calendar-name cal-name
+                                                   :range-min-date min-date}]
+                     [:effect/gcal-import {:calendar-token calendar-token
+                                           :calendar-id selected-calendar-id
+                                           :calendar-name cal-name
+                                           :range-min-date min-date}])]}))
+
+    :gcal/events-loaded
+    (let [[{:keys [events calendar-name range-min-date]}] args
+          converted (model/convert-google-calendar-events
+                     events {:today (:today state)
+                             :calendar-name calendar-name
+                             :range-min-date range-min-date
+                             :now now})
+          preview-items (vec
+                         (map (fn [cand]
+                                (let [existing (model/find-matching-imported-entry (:entries state) cand)
+                                      cand-rec (or (:recurrence cand) "")
+                                      existing-rec (or (:recurrence existing) "")
+                                      eff-rec (if (and existing (str/blank? cand-rec))
+                                                existing-rec
+                                                cand-rec)
+                                      gains-rec? (and existing
+                                                      (str/blank? existing-rec)
+                                                      (not (str/blank? cand-rec)))]
+                                  {:id (:id cand)
+                                   :entry cand
+                                   :selected? (or (nil? existing) gains-rec?)
+                                   :already-imported? (some? existing)
+                                   :auto-detected? (not (str/blank? cand-rec))
+                                   :recurrence eff-rec
+                                   :recurrence-modified? false}))
+                              converted))]
+      {:state (assoc state :calendar-import
+                     (merge (or (:calendar-import state) {})
+                            {:status :preview
+                             :calendar-name calendar-name
+                             :preview-items preview-items
+                             :error nil}))
+       :effects []})
+
+    :gcal/toggle-preview-item
+    (let [[item-id] args]
+      {:state (update-in state [:calendar-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (update it :selected? not)
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gcal/set-preview-recurrence
+    (let [[item-id mode] args]
+      {:state (update-in state [:calendar-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (let [anchor (or (get-in it [:entry :date]) (:today state))
+                                           new-rec (resolve-recurrence-mode (:recurrence it) mode anchor)]
+                                       (assoc it
+                                              :recurrence new-rec
+                                              :recurrence-modified? true
+                                              :selected? true))
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gcal/update-preview-custom-recurrence
+    (let [[item-id field val] args]
+      {:state (update-in state [:calendar-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (let [anchor (or (get-in it [:entry :date]) (:today state))
+                                           new-rec (apply-custom-recurrence-edit (:recurrence it) anchor field val)]
+                                       (assoc it
+                                              :recurrence new-rec
+                                              :recurrence-modified? true
+                                              :selected? true))
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gcal/toggle-preview-day
+    (let [[item-id day-key] args]
+      {:state (update-in state [:calendar-import :preview-items]
+                         (fn [items]
+                           (mapv (fn [it]
+                                   (if (= (:id it) item-id)
+                                     (let [curr-days (dates/parse-recurrence-days (:recurrence it))
+                                           next-days (if (contains? curr-days day-key)
+                                                       (disj curr-days day-key)
+                                                       (conj curr-days day-key))
+                                           new-rec (dates/format-recurrence-days next-days)]
+                                       (assoc it
+                                              :recurrence new-rec
+                                              :recurrence-modified? true
+                                              :selected? true))
+                                     it))
+                                 items)))
+       :effects []})
+
+    :gcal/back-to-calendars
+    {:state (assoc-in state [:calendar-import :status] :ready)
+     :effects []}
+
+    :gcal/confirm-import
+    (let [items (get-in state [:calendar-import :preview-items])
+          chosen (->> items
+                      (filter :selected?)
+                      (mapv (fn [{:keys [entry recurrence recurrence-modified?]}]
+                              (cond-> (assoc entry :recurrence (or recurrence ""))
+                                recurrence-modified? (assoc :force-recurrence? true)))))
+          {:keys [entries imported-count updated-count skipped-count recurring-count]}
+          (model/merge-imported-tasks (:entries state) chosen)
+          next-colors (model/ensure-tag-colors entries (:tag-colors state))
+          msg (cond
+                (and (zero? imported-count) (pos? updated-count))
+                (str "Updated " updated-count " event" (when (not= updated-count 1) "s")
+                     (when (pos? recurring-count)
+                       (str " (" recurring-count " repeating)")))
+
+                :else
+                (str "Imported " imported-count " event" (when (not= imported-count 1) "s")
+                     (when (pos? recurring-count)
+                       (str " (" recurring-count " repeating)"))
+                     (when (pos? updated-count)
+                       (str " · " updated-count " updated"))
+                     (when (pos? skipped-count)
+                       (str " · " skipped-count " already imported"))))]
+      {:state (assoc state
+                     :entries entries
+                     :tag-colors next-colors
+                     :calendar-import nil
+                     :toast {:message msg})
+       :effects (cond-> []
+                  (not= entries (:entries state)) (conj [:effect/sync-entries {:immediate? true}])
+                  (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors]))})
+
+    :gcal/error
+    (let [[message] args]
+      {:state (if (:calendar-import state)
+                (-> state
+                    (assoc-in [:calendar-import :status] :error)
+                    (assoc-in [:calendar-import :error] message))
+                state)
+       :effects []})
+
+    :gcal/close
+    {:state (assoc state :calendar-import nil)
+     :effects []}
 
     {:state state :effects []}))
 
@@ -1351,6 +1913,10 @@
       (and (keyword? action-type)
            (= "sheet" (namespace action-type)))
       (plan-sheet-action state action-type args)
+
+      (and (keyword? action-type)
+           (contains? #{"gtasks" "gcal"} (namespace action-type)))
+      (plan-import-action state action-type args now)
 
       :else
       (case action-type
@@ -1673,7 +2239,7 @@
       :android/state-pushed
       (let [[{:keys [storage-mode auth-status entries ideas habits spreadsheet-id sheet-title
                      ideas-sheet-title habits-sheet-title settings-sheet-title ideas-panel-position
-                     ideas-panel-collapsed? habits-panel-collapsed? offline? pending-sync?
+                     ideas-panel-collapsed? habits-panel-collapsed? theme offline? pending-sync?
                      sync-status sync-error auth-error scroll-to-today?]}] args
             next-status (or auth-status (:auth-status state))
             becoming-ready? (and (not= (:auth-status state) :ready)
@@ -1720,6 +2286,7 @@
                   (some? ideas-panel-position) (assoc :ideas-panel-position (model/normalize-ideas-panel-position ideas-panel-position))
                   (some? ideas-panel-collapsed?) (assoc :ideas-panel-collapsed? (boolean ideas-panel-collapsed?))
                   (some? habits-panel-collapsed?) (assoc :habits-panel-collapsed? (boolean habits-panel-collapsed?))
+                  (some? theme) (assoc :theme (model/normalize-theme theme))
                   (some? offline?) (assoc :offline? (boolean offline?))
                   (some? sync-status) (assoc :sync-status sync-status)
                   (contains? (first args) :sync-error) (assoc :sync-error sync-error)
@@ -1735,6 +2302,10 @@
       ;; --- Feed View Controls & Tag Filter ---
       :ui/toggle-ideas-panel-collapsed
       (apply-panel-pref state {:ideas-collapsed? (not (:ideas-panel-collapsed? state))} now)
+
+      :ui/toggle-icebox-ideas
+      {:state (update state :icebox-ideas-expanded? not)
+       :effects []}
 
       :ui/toggle-done-ideas
       {:state (update state :done-ideas-expanded? not)
@@ -1752,17 +2323,23 @@
       (let [[pos] args]
         (apply-panel-pref state {:position pos} now))
 
+      :ui/set-theme
+      (let [[theme-id] args]
+        (apply-panel-pref state {:theme theme-id} now))
+
       :ui/toggle-hide-completed
       (let [next-val (not (:hide-completed? state))]
         {:state (assoc state :hide-completed? next-val)
          :effects [[:effect/save-prefs {:hide-completed? next-val}]]})
 
       :ui/toggle-tag-filter-menu
-      {:state (update state :tag-filter-open? not)
+      {:state (assoc state
+                     :tag-filter-open? (not (:tag-filter-open? state))
+                     :open-dropdown nil)
        :effects []}
 
       :ui/open-tag-filter-menu
-      {:state (assoc state :tag-filter-open? true)
+      {:state (assoc state :tag-filter-open? true :open-dropdown nil)
        :effects []}
 
       :ui/close-tag-filter-menu
@@ -1771,7 +2348,7 @@
 
       :ui/open-dropdown
       (let [[which] args]
-        {:state (assoc state :open-dropdown which)
+        {:state (assoc state :open-dropdown which :tag-filter-open? false)
          :effects []})
 
       :ui/close-dropdown
@@ -1783,8 +2360,30 @@
 
       :ui/toggle-dropdown
       (let [[which] args]
-        {:state (update state :open-dropdown #(if (= % which) nil which))
+        {:state (assoc state
+                       :open-dropdown (if (= (:open-dropdown state) which) nil which)
+                       :tag-filter-open? false)
          :effects []})
+
+      :ui/set-type-filter
+      (let [[raw-type] args]
+        {:state (assoc state
+                       :active-type (model/normalize-type-filter raw-type)
+                       :open-dropdown nil)
+         :effects []})
+
+      :ui/clear-type-filter
+      {:state (assoc state :active-type nil :open-dropdown nil)
+       :effects []}
+
+      :ui/clear-all-filters
+      {:state (assoc state
+                     :active-type nil
+                     :active-tags #{}
+                     :tag-filter-open? false
+                     :open-dropdown nil
+                     :color-picker-tag nil)
+       :effects []}
 
       :ui/toggle-tag-filter
       (let [[raw-tag] args
@@ -2662,511 +3261,6 @@
       {:state (assoc state :composer nil)
        :effects []}
 
-      ;; --- Google Tasks Import ---
-      :gtasks/open
-      {:state (assoc state
-                     :tag-filter-open? false
-                     :tasks-import {:status :loading-lists
-                                    :lists []
-                                    :selected-list-id nil
-                                    :include-completed? false
-                                    :include-stale-recurring? false
-                                    :tasks-token nil
-                                    :error nil
-                                    :result nil})
-       :effects [(if (:android-mode? state)
-                   [:effect/android-gtasks-load-lists]
-                   [:effect/gtasks-load-lists {:client-id (:google-client-id state)
-                                               :hint (:user-email state)}])]}
-
-      :gtasks/lists-loaded
-      (let [[{:keys [lists tasks-token]}] args
-            default-id (pick-default-task-list-id lists)]
-        {:state (assoc state :tasks-import
-                       {:status :ready
-                        :lists (vec lists)
-                        :selected-list-id default-id
-                        :include-completed? (boolean (get-in state [:tasks-import :include-completed?]))
-                        :include-stale-recurring? (boolean (get-in state [:tasks-import :include-stale-recurring?]))
-                        :tasks-token tasks-token
-                        :error nil
-                        :result nil})
-         :effects []})
-
-      :gtasks/select-list
-      (let [[list-id] args]
-        {:state (assoc-in state [:tasks-import :selected-list-id] list-id)
-         :effects []})
-
-      :gtasks/toggle-include-completed
-      {:state (update-in state [:tasks-import :include-completed?] not)
-       :effects []}
-
-      :gtasks/toggle-include-stale-recurring
-      {:state (update-in state [:tasks-import :include-stale-recurring?] not)
-       :effects []}
-
-      :gtasks/run-import
-      (let [{:keys [selected-list-id lists include-completed? tasks-token]} (:tasks-import state)
-            list-name (if (= selected-list-id "__all__")
-                        "All lists"
-                        (:title (some #(when (= (:id %) selected-list-id) %) lists)))]
-        (if (str/blank? selected-list-id)
-          {:state (assoc-in state [:tasks-import :error] "Please select a Google Tasks list.")
-           :effects []}
-          {:state (assoc-in state [:tasks-import :status] :importing)
-           :effects [(if (:android-mode? state)
-                       [:effect/android-gtasks-import {:list-id selected-list-id
-                                                       :list-name list-name
-                                                       :include-completed? include-completed?}]
-                       [:effect/gtasks-import {:tasks-token tasks-token
-                                               :list-id selected-list-id
-                                               :list-name list-name
-                                               :lists lists
-                                               :include-completed? include-completed?}])]}))
-
-      :gtasks/load-takeout-file
-      (let [[file] args]
-        (if-not file
-          {:state state :effects []}
-          {:state (assoc-in state [:tasks-import :status] :importing)
-           :effects [[:effect/gtasks-read-takeout-file file]]}))
-
-      :gtasks/takeout-parsed
-      (let [[{:keys [takeout file-name]}] args
-            parsed-lists (model/extract-takeout-task-lists takeout)]
-        (if (empty? parsed-lists)
-          {:state (-> state
-                      (assoc-in [:tasks-import :status] :error)
-                      (assoc-in [:tasks-import :error] "No task lists were found in that Tasks.json file."))
-           :effects []}
-          (let [reminders-id (some #(when (= "reminders" (str/lower-case (str/trim (or (:title %) "")))) (:id %))
-                                   parsed-lists)
-                default-selected (if reminders-id
-                                   #{reminders-id}
-                                   (set (map :id parsed-lists)))]
-            {:state (assoc state :tasks-import
-                           (merge (or (:tasks-import state) {})
-                                  {:status :takeout-lists
-                                   :takeout-file-name (or file-name "Tasks.json")
-                                   :takeout-lists parsed-lists
-                                   :takeout-selected-ids default-selected
-                                   :error nil}))
-             :effects []})))
-
-      :gtasks/toggle-takeout-list
-      (let [[list-id] args]
-        {:state (update-in state [:tasks-import :takeout-selected-ids]
-                           (fn [sel]
-                             (let [s (set sel)]
-                               (if (contains? s list-id)
-                                 (disj s list-id)
-                                 (conj s list-id)))))
-         :effects []})
-
-      :gtasks/select-all-takeout-lists
-      (let [all-ids (set (map :id (get-in state [:tasks-import :takeout-lists])))]
-        {:state (assoc-in state [:tasks-import :takeout-selected-ids] all-ids)
-         :effects []})
-
-      :gtasks/clear-takeout-lists
-      {:state (assoc-in state [:tasks-import :takeout-selected-ids] #{})
-       :effects []}
-
-      :gtasks/preview-takeout-selected
-      (let [{:keys [takeout-lists takeout-selected-ids include-completed? include-stale-recurring? takeout-file-name]} (:tasks-import state)
-            sel-ids (set takeout-selected-ids)
-            chosen-lists (vec (filter #(contains? sel-ids (:id %)) takeout-lists))
-            label (if (= 1 (count chosen-lists))
-                    (:title (first chosen-lists))
-                    (str (count chosen-lists) " lists from " (or takeout-file-name "Tasks.json")))]
-        (if (empty? chosen-lists)
-          {:state state :effects []}
-          (plan-action state [:gtasks/import-completed
-                              {:takeout {:kind "tasks#taskLists" :items chosen-lists}
-                               :list-name label
-                               :include-completed? (boolean include-completed?)
-                               :include-stale-recurring? (boolean include-stale-recurring?)
-                               :back-status :takeout-lists}])))
-
-      :gtasks/import-completed
-      (let [[{:keys [tasks takeout list-name include-completed? include-stale-recurring? back-status]}] args
-            inc-done? (if (some? include-completed?)
-                        (boolean include-completed?)
-                        (boolean (get-in state [:tasks-import :include-completed?])))
-            inc-stale? (if (some? include-stale-recurring?)
-                         (boolean include-stale-recurring?)
-                         (boolean (get-in state [:tasks-import :include-stale-recurring?])))
-            all-raw-tasks (if takeout
-                            (mapcat :items (model/extract-takeout-task-lists takeout))
-                            (or tasks []))
-            convert-fn (fn [with-stale?]
-                         (if takeout
-                           (model/convert-google-takeout-tasks takeout {:today (:today state)
-                                                                        :include-completed? inc-done?
-                                                                        :include-stale-recurring? with-stale?
-                                                                        :now now})
-                           (model/convert-google-tasks tasks {:today (:today state)
-                                                              :list-name list-name
-                                                              :include-completed? inc-done?
-                                                              :include-stale-recurring? with-stale?
-                                                              :now now})))
-            converted (convert-fn inc-stale?)
-            stale-skipped (if inc-stale?
-                            0
-                            (max 0 (- (count (convert-fn true)) (count converted))))
-            completed-scanned (count (filter #(= "completed" (:status %)) all-raw-tasks))
-            preview-items (vec
-                           (map (fn [cand]
-                                  (let [existing (model/find-matching-imported-entry (:entries state) cand)
-                                        cand-rec (or (:recurrence cand) "")
-                                        existing-rec (or (:recurrence existing) "")
-                                        eff-rec (if (and existing (str/blank? cand-rec))
-                                                  existing-rec
-                                                  cand-rec)
-                                        gains-rec? (and existing
-                                                        (str/blank? existing-rec)
-                                                        (not (str/blank? cand-rec)))]
-                                    {:id (:id cand)
-                                     :entry cand
-                                     :selected? (or (nil? existing) gains-rec?)
-                                     :already-imported? (some? existing)
-                                     :auto-detected? (not (str/blank? cand-rec))
-                                     :recovered? (boolean (:gtask-recovered-series? cand))
-                                     :stale? (boolean (:gtask-stale-series? cand))
-                                     :recurrence eff-rec
-                                     :recurrence-modified? false}))
-                                (sort-by (juxt :date #(str/lower-case (or (:text %) ""))) converted)))]
-        {:state (assoc state :tasks-import
-                       (merge (or (:tasks-import state) {})
-                              {:status :preview
-                               :back-status (or back-status :ready)
-                               :list-name list-name
-                               :preview-items preview-items
-                               :completed-scanned completed-scanned
-                               :stale-skipped-count stale-skipped
-                               :raw-count (count all-raw-tasks)
-                               :error nil}))
-         :effects []})
-
-      :gtasks/toggle-preview-item
-      (let [[item-id] args]
-        {:state (update-in state [:tasks-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (update it :selected? not)
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gtasks/set-preview-recurrence
-      (let [[item-id mode] args]
-        {:state (update-in state [:tasks-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (let [anchor (or (get-in it [:entry :date]) (:today state))
-                                             new-rec (resolve-recurrence-mode (:recurrence it) mode anchor)]
-                                         (assoc it
-                                                :recurrence new-rec
-                                                :recurrence-modified? true
-                                                :selected? true))
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gtasks/update-preview-custom-recurrence
-      (let [[item-id field val] args]
-        {:state (update-in state [:tasks-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (let [anchor (or (get-in it [:entry :date]) (:today state))
-                                             new-rec (apply-custom-recurrence-edit (:recurrence it) anchor field val)]
-                                         (assoc it
-                                                :recurrence new-rec
-                                                :recurrence-modified? true
-                                                :selected? true))
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gtasks/toggle-preview-day
-      (let [[item-id day-key] args]
-        {:state (update-in state [:tasks-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (let [curr-days (dates/parse-recurrence-days (:recurrence it))
-                                             next-days (if (contains? curr-days day-key)
-                                                         (disj curr-days day-key)
-                                                         (conj curr-days day-key))
-                                             new-rec (dates/format-recurrence-days next-days)]
-                                         (assoc it
-                                                :recurrence new-rec
-                                                :recurrence-modified? true
-                                                :selected? true))
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gtasks/back-to-lists
-      (let [curr-status (get-in state [:tasks-import :status])
-            back-status (get-in state [:tasks-import :back-status])
-            target (if (and (= curr-status :preview) (= back-status :takeout-lists))
-                     :takeout-lists
-                     :ready)]
-        {:state (assoc-in state [:tasks-import :status] target)
-         :effects []})
-
-      :gtasks/confirm-import
-      (let [items (get-in state [:tasks-import :preview-items])
-            chosen (->> items
-                        (filter :selected?)
-                        (mapv (fn [{:keys [entry recurrence recurrence-modified?]}]
-                                (cond-> (assoc entry :recurrence (or recurrence ""))
-                                  recurrence-modified? (assoc :force-recurrence? true)))))
-            {:keys [entries imported-count updated-count skipped-count recurring-count]}
-            (model/merge-imported-tasks (:entries state) chosen)
-            next-colors (model/ensure-tag-colors entries (:tag-colors state))
-            msg (cond
-                  (and (zero? imported-count) (pos? updated-count))
-                  (str "Updated " updated-count " task" (when (not= updated-count 1) "s")
-                       (when (pos? recurring-count)
-                         (str " (" recurring-count " repeating)")))
-
-                  :else
-                  (str "Imported " imported-count " task" (when (not= imported-count 1) "s")
-                       (when (pos? recurring-count)
-                         (str " (" recurring-count " repeating)"))
-                       (when (pos? updated-count)
-                         (str " · " updated-count " updated"))
-                       (when (pos? skipped-count)
-                         (str " · " skipped-count " already imported"))))]
-        {:state (assoc state
-                       :entries entries
-                       :tag-colors next-colors
-                       :tasks-import nil
-                       :toast {:message msg})
-         :effects (cond-> []
-                    (not= entries (:entries state)) (conj [:effect/sync-entries {:immediate? true}])
-                    (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors]))})
-
-      :gtasks/error
-      (let [[message] args]
-        {:state (if (:tasks-import state)
-                  (-> state
-                      (assoc-in [:tasks-import :status] :error)
-                      (assoc-in [:tasks-import :error] message))
-                  state)
-         :effects []})
-
-      :gtasks/close
-      {:state (assoc state :tasks-import nil)
-       :effects []}
-
-      ;; --- Google Calendar Import ---
-      :gcal/open
-      {:state (assoc state
-                     :tag-filter-open? false
-                     :tasks-import nil
-                     :calendar-import {:status :loading-calendars
-                                       :calendars []
-                                       :selected-calendar-id nil
-                                       :range "upcoming"
-                                       :calendar-token nil
-                                       :error nil})
-       :effects [(if (:android-mode? state)
-                   [:effect/android-gcal-load-calendars]
-                   [:effect/gcal-load-calendars {:client-id (:google-client-id state)
-                                                 :hint (:user-email state)}])]}
-
-      :gcal/calendars-loaded
-      (let [[{:keys [calendars calendar-token]}] args
-            default-id (pick-default-calendar-id calendars)]
-        {:state (assoc state :calendar-import
-                       {:status :ready
-                        :calendars (vec calendars)
-                        :selected-calendar-id default-id
-                        :range (or (get-in state [:calendar-import :range]) "upcoming")
-                        :calendar-token calendar-token
-                        :error nil})
-         :effects []})
-
-      :gcal/select-calendar
-      (let [[cal-id] args]
-        {:state (assoc-in state [:calendar-import :selected-calendar-id] cal-id)
-         :effects []})
-
-      :gcal/select-range
-      (let [[range-key] args]
-        {:state (assoc-in state [:calendar-import :range] range-key)
-         :effects []})
-
-      :gcal/run-import
-      (let [{:keys [selected-calendar-id calendars range calendar-token]} (:calendar-import state)
-            cal-name (:summary (some #(when (= (:id %) selected-calendar-id) %) calendars))
-            min-date (calendar-range->min-date (:today state) range)]
-        (if (str/blank? selected-calendar-id)
-          {:state (assoc-in state [:calendar-import :error] "Please select a Google Calendar.")
-           :effects []}
-          {:state (assoc-in state [:calendar-import :status] :importing)
-           :effects [(if (:android-mode? state)
-                       [:effect/android-gcal-import {:calendar-id selected-calendar-id
-                                                     :calendar-name cal-name
-                                                     :range-min-date min-date}]
-                       [:effect/gcal-import {:calendar-token calendar-token
-                                             :calendar-id selected-calendar-id
-                                             :calendar-name cal-name
-                                             :range-min-date min-date}])]}))
-
-      :gcal/events-loaded
-      (let [[{:keys [events calendar-name range-min-date]}] args
-            converted (model/convert-google-calendar-events
-                       events {:today (:today state)
-                               :calendar-name calendar-name
-                               :range-min-date range-min-date
-                               :now now})
-            preview-items (vec
-                           (map (fn [cand]
-                                  (let [existing (model/find-matching-imported-entry (:entries state) cand)
-                                        cand-rec (or (:recurrence cand) "")
-                                        existing-rec (or (:recurrence existing) "")
-                                        eff-rec (if (and existing (str/blank? cand-rec))
-                                                  existing-rec
-                                                  cand-rec)
-                                        gains-rec? (and existing
-                                                        (str/blank? existing-rec)
-                                                        (not (str/blank? cand-rec)))]
-                                    {:id (:id cand)
-                                     :entry cand
-                                     :selected? (or (nil? existing) gains-rec?)
-                                     :already-imported? (some? existing)
-                                     :auto-detected? (not (str/blank? cand-rec))
-                                     :recurrence eff-rec
-                                     :recurrence-modified? false}))
-                                converted))]
-        {:state (assoc state :calendar-import
-                       (merge (or (:calendar-import state) {})
-                              {:status :preview
-                               :calendar-name calendar-name
-                               :preview-items preview-items
-                               :error nil}))
-         :effects []})
-
-      :gcal/toggle-preview-item
-      (let [[item-id] args]
-        {:state (update-in state [:calendar-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (update it :selected? not)
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gcal/set-preview-recurrence
-      (let [[item-id mode] args]
-        {:state (update-in state [:calendar-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (let [anchor (or (get-in it [:entry :date]) (:today state))
-                                             new-rec (resolve-recurrence-mode (:recurrence it) mode anchor)]
-                                         (assoc it
-                                                :recurrence new-rec
-                                                :recurrence-modified? true
-                                                :selected? true))
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gcal/update-preview-custom-recurrence
-      (let [[item-id field val] args]
-        {:state (update-in state [:calendar-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (let [anchor (or (get-in it [:entry :date]) (:today state))
-                                             new-rec (apply-custom-recurrence-edit (:recurrence it) anchor field val)]
-                                         (assoc it
-                                                :recurrence new-rec
-                                                :recurrence-modified? true
-                                                :selected? true))
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gcal/toggle-preview-day
-      (let [[item-id day-key] args]
-        {:state (update-in state [:calendar-import :preview-items]
-                           (fn [items]
-                             (mapv (fn [it]
-                                     (if (= (:id it) item-id)
-                                       (let [curr-days (dates/parse-recurrence-days (:recurrence it))
-                                             next-days (if (contains? curr-days day-key)
-                                                         (disj curr-days day-key)
-                                                         (conj curr-days day-key))
-                                             new-rec (dates/format-recurrence-days next-days)]
-                                         (assoc it
-                                                :recurrence new-rec
-                                                :recurrence-modified? true
-                                                :selected? true))
-                                       it))
-                                   items)))
-         :effects []})
-
-      :gcal/back-to-calendars
-      {:state (assoc-in state [:calendar-import :status] :ready)
-       :effects []}
-
-      :gcal/confirm-import
-      (let [items (get-in state [:calendar-import :preview-items])
-            chosen (->> items
-                        (filter :selected?)
-                        (mapv (fn [{:keys [entry recurrence recurrence-modified?]}]
-                                (cond-> (assoc entry :recurrence (or recurrence ""))
-                                  recurrence-modified? (assoc :force-recurrence? true)))))
-            {:keys [entries imported-count updated-count skipped-count recurring-count]}
-            (model/merge-imported-tasks (:entries state) chosen)
-            next-colors (model/ensure-tag-colors entries (:tag-colors state))
-            msg (cond
-                  (and (zero? imported-count) (pos? updated-count))
-                  (str "Updated " updated-count " event" (when (not= updated-count 1) "s")
-                       (when (pos? recurring-count)
-                         (str " (" recurring-count " repeating)")))
-
-                  :else
-                  (str "Imported " imported-count " event" (when (not= imported-count 1) "s")
-                       (when (pos? recurring-count)
-                         (str " (" recurring-count " repeating)"))
-                       (when (pos? updated-count)
-                         (str " · " updated-count " updated"))
-                       (when (pos? skipped-count)
-                         (str " · " skipped-count " already imported"))))]
-        {:state (assoc state
-                       :entries entries
-                       :tag-colors next-colors
-                       :calendar-import nil
-                       :toast {:message msg})
-         :effects (cond-> []
-                    (not= entries (:entries state)) (conj [:effect/sync-entries {:immediate? true}])
-                    (not= next-colors (:tag-colors state)) (conj [:effect/save-tag-colors next-colors]))})
-
-      :gcal/error
-      (let [[message] args]
-        {:state (if (:calendar-import state)
-                  (-> state
-                      (assoc-in [:calendar-import :status] :error)
-                      (assoc-in [:calendar-import :error] message))
-                  state)
-         :effects []})
-
-      :gcal/close
-      {:state (assoc state :calendar-import nil)
-       :effects []}
-
       ;; --- DOM Lifecycle Actions ---
       :dom/focus-end
       (let [[node] args]
@@ -3182,6 +3276,11 @@
       (let [[node] args]
         {:state state
          :effects [[:effect/register-today-node node]]})
+
+      :dom/position-idea-panel
+      (let [[node] args]
+        {:state state
+         :effects [[:effect/position-idea-panel node]]})
 
       ;; --- Event Modifier Pseudo-Actions ---
       :event/stop-propagation

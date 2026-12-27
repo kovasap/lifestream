@@ -422,8 +422,8 @@
     (is (= :xl (model/normalize-idea-size "XL")))
     (is (= :medium (model/normalize-idea-size "unknown")))
 
-    (let [ideas [(model/make-idea {:id "i1" :text "Build kayak" :size :xl :tags ["craft"] :order 0 :completed true :created-at "2026-12-01T10:00:00Z"})
-                 (model/make-idea {:id "i2" :text "Roast coffee" :size :small :tags ["cooking"] :order 1 :completed false :created-at "2026-12-01T10:01:00Z"})]
+    (let [ideas [(model/make-idea {:id "i1" :text "Build kayak" :size :xl :tags ["craft"] :order 0 :completed true :iceboxed false :created-at "2026-12-01T10:00:00Z"})
+                 (model/make-idea {:id "i2" :text "Roast coffee" :size :small :tags ["cooking"] :order 1 :completed false :iceboxed true :created-at "2026-12-01T10:01:00Z"})]
           rows (model/ideas->rows ideas)
           parsed (model/rows->ideas rows)
           legacy-rows [["text" "size" "tags" "order" "id" "created_at" "updated_at"]
@@ -433,8 +433,11 @@
       (is (= "XL" (second (second rows))))
       (is (= (model/sort-ideas ideas) parsed))
       (is (true? (:completed (first parsed))))
+      (is (false? (:iceboxed (first parsed))))
       (is (false? (:completed (second parsed))))
-      (is (false? (:completed (first parsed-legacy))))))
+      (is (true? (:iceboxed (second parsed))))
+      (is (false? (:completed (first parsed-legacy))))
+      (is (false? (:iceboxed (first parsed-legacy))))))
 
   (testing "manual reordering and entry <-> idea conversion"
     (let [ideas [(model/make-idea {:id "i1" :text "First" :size :small :order 0})
@@ -585,3 +588,24 @@
       (is (= ["drink water" "stretch" "review tasks"] (:actions (get by-id "h1"))))
       (is (= "finish evening meal" (:trigger (get by-id "h2"))))
       (is (= "after" (:timing (get by-id "h2")))))))
+
+(deftest entry-type-filter-test
+  (testing "build-feed-days and overdue-tasks filter to events, tasks, or observations"
+    (let [entries [(model/make-entry {:id "e1" :type :event :date "2027-01-01" :time "10:00" :text "Standup"})
+                   (model/make-entry {:id "t1" :type :task :date "2027-01-01" :text "Buy milk"})
+                   (model/make-entry {:id "t-old" :type :task :date "2026-12-30" :text "Overdue task"})
+                   (model/make-entry {:id "o1" :type :observation :date "2027-01-01" :text "Sunny day"})]
+          today-entries (fn [active-type]
+                          (:entries (first (model/build-feed-days entries {:today "2027-01-01"
+                                                                           :window-before 0
+                                                                           :window-after 0
+                                                                           :active-type active-type}))))]
+      (is (= #{"e1" "t1" "o1"} (set (map :id (today-entries nil)))))
+      (is (= ["e1"] (mapv :id (today-entries :event))))
+      (is (= ["t1"] (mapv :id (today-entries :task))))
+      (is (= ["o1"] (mapv :id (today-entries :observation))))
+      ;; Overdue tasks show for nil or :task, and are hidden for :event or :observation
+      (is (= 1 (count (model/overdue-tasks entries {:today "2027-01-01" :active-type nil}))))
+      (is (= 1 (count (model/overdue-tasks entries {:today "2027-01-01" :active-type :task}))))
+      (is (= 0 (count (model/overdue-tasks entries {:today "2027-01-01" :active-type :event}))))
+      (is (= 0 (count (model/overdue-tasks entries {:today "2027-01-01" :active-type :observation})))))))

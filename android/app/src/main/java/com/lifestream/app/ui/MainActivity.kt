@@ -842,9 +842,11 @@ class MainActivity : AppCompatActivity() {
             val pos = if (obj.optString("ideasPanelPosition", "right") == "left") "left" else "right"
             val collapsed = obj.optBoolean("ideasPanelCollapsed", false)
             val habitsCollapsed = obj.optBoolean("habitsPanelCollapsed", true)
+            val themeId = LifestreamRepository.normalizeTheme(obj.optString("theme", repo.theme))
             repo.ideasPanelPosition = pos
             repo.ideasPanelCollapsed = collapsed
             repo.habitsPanelCollapsed = habitsCollapsed
+            repo.theme = themeId
             if (repo.storageMode == "google") {
                 repo.settingsDirty = true
                 if (!repo.isNetworkAvailable()) {
@@ -859,7 +861,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     try {
                         withContext(Dispatchers.IO) {
-                            repo.syncSettingsToGoogle(token, pos, collapsed, habitsCollapsed)
+                            repo.syncSettingsToGoogle(token, pos, collapsed, habitsCollapsed, themeId)
                         }
                     } catch (_: Exception) {
                         SyncWorker.enqueueImmediateUpload(applicationContext)

@@ -625,3 +625,78 @@
       ;; Restoring flips completed back to false and syncs
       (is (false? (:completed (model/find-idea (:ideas s3) "i1"))))
       (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff3)))))
+
+(deftest aspirational-icebox-toggle-and-section-test
+  (testing "moving an idea to/from the icebox persists iceboxed flag, closes editor, and toggles Icebox section"
+    (let [i1 (model/make-idea {:id "i1" :text "Build kayak" :size :xl :order 0})
+          i2 (model/make-idea {:id "i2" :text "Roast coffee" :size :small :order 1})
+          s0 (assoc (base-state) :ideas [i1 i2] :editing-idea-id "i1")
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:idea/toggle-icebox "i1"])
+          {s2 :state} (actions/plan-action s1 [:ui/toggle-icebox-ideas])
+          {s3 :state eff3 :effects} (actions/plan-action s2 [:idea/toggle-icebox "i1"])]
+      (is (false? (:icebox-ideas-expanded? s0)))
+      (is (true? (:iceboxed (model/find-idea (:ideas s1) "i1"))))
+      (is (false? (:iceboxed (model/find-idea (:ideas s1) "i2"))))
+      (is (nil? (:editing-idea-id s1)))
+      (is (= "i1" (get-in s1 [:toast :undo-toggle-icebox-idea-id])))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff1))
+      (is (true? (:icebox-ideas-expanded? s2)))
+      ;; Removing from icebox flips iceboxed back to false and syncs
+      (is (false? (:iceboxed (model/find-idea (:ideas s3) "i1"))))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff3)))))
+
+(deftest type-filter-actions-test
+  (testing "setting, clearing, and clear-all-filters update :active-type cleanly"
+    (let [s0 (assoc (base-state) :active-tags #{"work"} :open-dropdown :type-filter)
+          {s1 :state} (actions/plan-action s0 [:ui/set-type-filter :event])
+          {s2 :state} (actions/plan-action s1 [:ui/set-type-filter :observation])
+          {s3 :state} (actions/plan-action s2 [:ui/clear-type-filter])
+          {s4 :state} (actions/plan-action s2 [:ui/clear-all-filters])]
+      (is (= :event (:active-type s1)))
+      (is (nil? (:open-dropdown s1)))
+      (is (= :observation (:active-type s2)))
+      (is (nil? (:active-type s3)))
+      (is (= #{"work"} (:active-tags s3)))
+      (is (nil? (:active-type s4)))
+      (is (empty? (:active-tags s4))))))
+
+(deftest theme-selection-and-settings-sheet-sync-test
+  (testing "selecting a theme updates state, saves local prefs, syncs to Google Sheet Settings, and restores on sheet load"
+    (let [s0 (assoc (actions/initial-state {:today "2027-01-01" :client-id "cid-1"})
+                    :storage-mode :google
+                    :auth-status :ready
+                    :access-token "tok"
+                    :spreadsheet-id "sheet-1"
+                    :sync-status :synced)
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:ui/set-theme "terminal"])
+          {s2 :state} (actions/plan-action s0 [:sheet/loaded {:spreadsheet-id "sheet-1"
+                                                              :sheet-title "Entries"
+                                                              :entries []
+                                                              :settings {"theme" {:value "roots" :updated-at "2027-01-01T12:00:00Z"}}}])
+          {s3 :state} (actions/plan-action s0 [:ui/set-theme "invalid-theme"])]
+      (is (= "air" (:theme s0)))
+      (is (= "terminal" (:theme s1)))
+      (is (= "terminal" (get-in (:sheet-settings s1) ["theme" :value])))
+      (is (some #(= [:effect/sync-settings] %) eff1))
+      (is (some #(= :effect/save-prefs (first %)) eff1))
+      (is (= "roots" (:theme s2)))
+      (is (= "air" (:theme s3))))))
+
+(deftest aspirational-hover-leave-panel-closes-details-test
+  (testing "hovering off the aspirational panel closes idea detail views and flushes pending edits"
+    (let [i1 (model/make-idea {:id "i1" :text "Build kayak" :size :xl :order 0})
+          s0 (assoc (base-state)
+                    :ideas [i1]
+                    :editing-idea-id "i1"
+                    :editing-idea-pinned? true
+                    :open-dropdown :idea-tags
+                    :ideas-dirty? true)
+          {s1 :state eff1 :effects} (actions/plan-action s0 [:idea/hover-leave-panel])
+          ;; On Android touch mode, mouseleave does not dismiss
+          {s-android :state} (actions/plan-action (assoc s0 :android-mode? true) [:idea/hover-leave-panel])]
+      (is (nil? (:editing-idea-id s1)))
+      (is (false? (:editing-idea-pinned? s1)))
+      (is (nil? (:open-dropdown s1)))
+      (is (false? (:ideas-dirty? s1)))
+      (is (some #(= [:effect/sync-ideas {:immediate? true}] %) eff1))
+      (is (= "i1" (:editing-idea-id s-android))))))

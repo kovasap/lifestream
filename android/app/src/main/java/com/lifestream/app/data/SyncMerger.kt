@@ -115,7 +115,8 @@ object SyncMerger {
         val size: IdeaSize,
         val tags: List<String>,
         val order: Double,
-        val completed: Boolean
+        val completed: Boolean,
+        val iceboxed: Boolean
     )
 
     private fun ideaSig(idea: Idea): IdeaSig = IdeaSig(
@@ -123,7 +124,8 @@ object SyncMerger {
         size = idea.size,
         tags = idea.tags,
         order = idea.order,
-        completed = idea.completed
+        completed = idea.completed,
+        iceboxed = idea.iceboxed
     )
 
     fun sameIdeaContent(a: Idea?, b: Idea?): Boolean =

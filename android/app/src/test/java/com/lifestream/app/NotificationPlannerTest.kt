@@ -151,4 +151,58 @@ class NotificationPlannerTest {
         val toPurge = NotificationPlanner.taskNotificationIdsToPurge(entries, active, today)
         assertEquals(setOf(doneId, recDoneTodayId, deletedId, legacyDoneId), toPurge)
     }
+
+    @Test
+    fun taskNotificationIdsToPurgeIncludesTasksRescheduledToFuture() {
+        val today = LocalDate.of(2026, 12, 10)
+        val entries = listOf(
+            Entry("t-future", EntryType.TASK, "2026-12-12", text = "Moved to future", completed = false),
+            Entry("t-overdue", EntryType.TASK, "2026-12-08", text = "Still overdue", completed = false),
+            Entry("t-today", EntryType.TASK, "2026-12-10", text = "Due today", completed = false)
+        )
+        val futureId = NotificationPlanner.taskNotificationId("t-future")
+        val overdueId = NotificationPlanner.taskNotificationId("t-overdue")
+        val todayId = NotificationPlanner.taskNotificationId("t-today")
+
+        val active = listOf(
+            ActiveTaskNotification(futureId, "t-future", "2026-12-10"),
+            ActiveTaskNotification(overdueId, "t-overdue", "2026-12-08"),
+            ActiveTaskNotification(todayId, "t-today", "2026-12-10")
+        )
+
+        val toPurge = NotificationPlanner.taskNotificationIdsToPurge(entries, active, today)
+        assertEquals(setOf(futureId), toPurge)
+    }
+
+    @Test
+    fun openDailyAndOverdueAlertsIncludesOverdueBeforeTodayAndSkipsCompletedAndFuture() {
+        val today = LocalDate.of(2026, 12, 10)
+        val entries = listOf(
+            Entry("t-overdue", EntryType.TASK, "2026-12-07", text = "Pay bills", completed = false),
+            Entry("t-overdue-done", EntryType.TASK, "2026-12-07", text = "Done old", completed = true),
+            Entry("t-today", EntryType.TASK, "2026-12-10", text = "Buy milk", completed = false),
+            Entry("t-tomorrow", EntryType.TASK, "2026-12-11", text = "Future task", completed = false),
+            Entry(
+                "rec-overdue",
+                EntryType.TASK,
+                "2026-12-01",
+                text = "Wednesday vlog",
+                recurrence = "days:wed",
+                completedDates = setOf("2026-12-02")
+            ),
+            Entry(
+                "rec-today-done",
+                EntryType.TASK,
+                "2026-12-01",
+                text = "Daily meds",
+                recurrence = "daily",
+                completedDates = setOf("2026-12-10", "2026-12-09", "2026-12-08", "2026-12-07", "2026-12-06", "2026-12-05", "2026-12-04", "2026-12-03", "2026-12-02", "2026-12-01")
+            )
+        )
+        // Dec 10, 2026 is Thursday; Dec 9 was Wednesday (uncompleted for rec-overdue)
+        val alerts = NotificationPlanner.openDailyAndOverdueAlerts(entries, today)
+        assertEquals(listOf("t-overdue", "rec-overdue", "t-today"), alerts.map { it.entry.id })
+        assertEquals(listOf(true, true, false), alerts.map { it.overdue })
+        assertEquals(listOf("2026-12-07", "2026-12-09", "2026-12-10"), alerts.map { it.occurrenceDate })
+    }
 }

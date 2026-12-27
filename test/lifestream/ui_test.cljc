@@ -400,3 +400,118 @@
     ;; Expanding Done ideas reveals the completed idea with a Restore button
     (is (= 1 (count (find-nodes expanded-tree #(= :div.done-idea-card (first %))))))
     (is (= 1 (count (find-nodes expanded-tree #(= :button.btn.btn-ghost.btn-xs.done-idea-restore-btn (first %))))))))
+
+(deftest aspirational-icebox-section-and-buttons-test
+  (let [active (model/make-idea {:id "i-act" :text "Build kayak" :size :xl :order 0 :iceboxed false})
+        active2 (model/make-idea {:id "i-act2" :text "Paint mural" :size :small :order 1 :iceboxed false})
+        iced (model/make-idea {:id "i-ice" :text "Learn pottery" :size :medium :order 2 :iceboxed true})
+        base (assoc (actions/initial-state {:today "2026-12-26"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0
+                    :ideas [active active2 iced])
+        collapsed-tree (ui/root-view (assoc base :editing-idea-id "i-act"))
+        android-tree (ui/root-view (assoc base :android-mode? true :editing-idea-id "i-act"))
+        expanded-tree (ui/root-view (assoc base :icebox-ideas-expanded? true :editing-idea-id "i-ice"))
+        move-btn (first (find-nodes collapsed-tree #(= :button.btn.btn-ghost.btn-sm.btn-idea-icebox (first %))))
+        remove-btn (first (find-nodes expanded-tree #(= :button.btn.btn-ghost.btn-sm.btn-idea-icebox (first %))))]
+    ;; Icebox section is collapsed by default, hiding iceboxed cards
+    (is (= 1 (count (find-nodes collapsed-tree #(= :button.icebox-ideas-toggle (first %))))))
+    (is (= 2 (count (find-nodes collapsed-tree #(= :div.idea-card (first %))))))
+    ;; Desktop removes up/down reorder arrows on aspirational ideas; Android keeps them
+    (is (= 0 (count (find-nodes collapsed-tree #(= :div.reorder-group (first %))))))
+    (is (= 0 (count (find-nodes collapsed-tree #(= :div.entry-actions.idea-reorder-quick (first %))))))
+    (is (= 1 (count (find-nodes android-tree #(= :div.reorder-group (first %))))))
+    ;; Editing an active idea shows compact snowflake emoji button with "Move to icebox" label/tooltip
+    (is (some? move-btn))
+    (is (= "Move to icebox" (:aria-label (node-attrs move-btn))))
+    (is (= "❄️" (last (last move-btn))))
+    (is (= [[:event/stop-propagation] [:idea/toggle-icebox "i-act"]]
+           (get-in (node-attrs move-btn) [:on :click])))
+    ;; Expanding Icebox shows iceboxed card, and editing it shows "Remove from icebox" label/tooltip
+    (is (= 3 (count (find-nodes expanded-tree #(= :div.idea-card (first %))))))
+    (is (some? remove-btn))
+    (is (= "Remove from icebox" (:aria-label (node-attrs remove-btn))))
+    (is (= "❄️" (last (last remove-btn))))
+    (is (= [[:event/stop-propagation] [:idea/toggle-icebox "i-ice"]]
+           (get-in (node-attrs remove-btn) [:on :click])))))
+
+(deftest type-filter-dropdown-and-stream-filtering-ui-test
+  (let [entries [(model/make-entry {:id "e1" :type :event :date "2027-01-01" :time "10:00" :text "Standup"})
+                 (model/make-entry {:id "t1" :type :task :date "2027-01-01" :text "Buy milk"})
+                 (model/make-entry {:id "t-old" :type :task :date "2026-12-30" :text "Old task"})
+                 (model/make-entry {:id "o1" :type :observation :date "2027-01-01" :text "Clear sky"})]
+        base (assoc (actions/initial-state {:today "2027-01-01"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0
+                    :entries entries)
+        open-menu-tree (ui/root-view (assoc base :open-dropdown :type-filter))
+        events-tree (ui/root-view (assoc base :active-type :event))
+        tasks-tree (ui/root-view (assoc base :active-type :task))
+        obs-tree (ui/root-view (assoc base :active-type :observation))]
+    ;; Dropdown renders all 4 options (All, Events, Tasks, Observations)
+    (is (= 1 (count (find-nodes open-menu-tree #(= :div.type-filter-menu (first %))))))
+    (is (= 4 (count (find-nodes open-menu-tree #(= :button.tag-menu-item.type-filter-item (first %))))))
+    ;; Filtering to Events renders only event cards, hides overdue tasks, and shows active filter chip
+    (is (= 1 (count (find-nodes events-tree #(= :div.entry-card.is-compact (first %))))))
+    (is (= 0 (count (find-nodes events-tree #(= :div.overdue-block (first %))))))
+    (is (= 1 (count (find-nodes events-tree #(= :button.type-filter-chip (first %))))))
+    ;; Filtering to Tasks shows task card + overdue block
+    (is (= 1 (count (find-nodes tasks-tree #(= :div.overdue-block (first %))))))
+    ;; Filtering to Observations renders only the observation card and hides overdue tasks
+    (is (= 1 (count (find-nodes obs-tree #(= :div.entry-card.is-compact (first %))))))
+    (is (= 0 (count (find-nodes obs-tree #(= :div.overdue-block (first %))))))))
+
+(deftest aspirational-idea-hover-side-panel-and-checkboxes-test
+  (let [idea (model/make-idea {:id "i1" :text "Build kayak" :size :xl :order 0})
+        done-idea (model/make-idea {:id "i2" :text "Roast coffee" :size :small :order 1 :completed true})
+        base (assoc (actions/initial-state {:today "2027-01-01"})
+                    :storage-mode :demo
+                    :auth-status :ready
+                    :window-before 0
+                    :window-after 0
+                    :editing-idea-id "i1"
+                    :done-ideas-expanded? true
+                    :ideas [idea done-idea])
+        right-panel-tree (ui/root-view (assoc base :ideas-panel-position :right))
+        left-panel-tree (ui/root-view (assoc base :ideas-panel-position :left))
+        ideas-panel (first (find-nodes right-panel-tree #(= :aside.ideas-panel (first %))))
+        bridge-right (first (find-nodes right-panel-tree #(= :div.idea-side-panel-bridge (first %))))
+        bridge-left (first (find-nodes left-panel-tree #(= :div.idea-side-panel-bridge (first %))))
+        sizers (find-nodes right-panel-tree #(= :div.entry-text-stack.idea-text-stack (first %)))
+        checkboxes (find-nodes right-panel-tree #(= :input.task-checkbox (first %)))]
+    ;; Hovering off the Aspirational panel triggers :idea/hover-leave-panel
+    (is (= [[:idea/hover-leave-panel]] (get-in (node-attrs ideas-panel) [:on :mouseleave])))
+    ;; Detail panel floats on the inward side of the Aspirational panel (never inline drawer)
+    (is (= 0 (count (find-nodes right-panel-tree #(= :div.idea-editor-drawer (first %))))))
+    (is (= "is-side-left" (:class (node-attrs bridge-right))))
+    (is (= "is-side-right" (:class (node-attrs bridge-left))))
+    ;; Zero-shift CSS Grid sizer stack is rendered when editing
+    (is (= 1 (count sizers)))
+    ;; Both active idea and done idea render checkboxes wired to [:idea/toggle-done id]
+    (is (= 2 (count checkboxes)))
+    (is (= [[:event/stop-propagation] [:idea/toggle-done "i1"]]
+           (get-in (node-attrs (first checkboxes)) [:on :change])))
+    (is (false? (:checked (node-attrs (first checkboxes)))))
+    (is (= [[:event/stop-propagation] [:idea/toggle-done "i2"]]
+           (get-in (node-attrs (second checkboxes)) [:on :change])))
+    (is (true? (:checked (node-attrs (second checkboxes)))))))
+
+(deftest theme-picker-in-header-more-menu-and-data-theme-attr-test
+  (let [st (assoc (actions/initial-state {:today "2027-01-01" :theme "terminal"})
+                  :storage-mode :demo
+                  :auth-status :ready
+                  :open-dropdown :header-more
+                  :window-before 0
+                  :window-after 0)
+        tree (ui/root-view st)
+        shell (first (find-nodes tree #(= :div.app-shell (first %))))
+        items (find-nodes tree #(= :button.hover-menu-item.theme-menu-item (first %)))
+        selected (filter #(some #{"is-selected"} (let [c (:class (node-attrs %))] (if (coll? c) c [c]))) items)]
+    (is (= "terminal" (:data-theme (node-attrs shell))))
+    (is (= (count model/themes) (count items)))
+    (is (= 1 (count selected)))
+    (is (= "true" (:aria-checked (node-attrs (first selected)))))))

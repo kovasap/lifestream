@@ -67,6 +67,7 @@
              "tags" (vec (or (:tags idea) []))
              "order" (or (:order idea) 0.0)
              "completed" (boolean (:completed idea))
+             "iceboxed" (boolean (:iceboxed idea))
              "createdAt" (or (:created-at idea) "")
              "updatedAt" (or (:updated-at idea) "")})
           ideas))))
@@ -91,14 +92,15 @@
 (defn save-habits! [habits]
   (call-native! "saveHabits" (habits->json habits)))
 
-(defn save-settings! [{:keys [ideas-panel-position ideas-panel-collapsed? habits-panel-collapsed?]}]
+(defn save-settings! [{:keys [ideas-panel-position ideas-panel-collapsed? habits-panel-collapsed? theme]}]
   (call-native! "saveSettings"
                 (.stringify js/JSON
                             (clj->js {"ideasPanelPosition" (name (model/normalize-ideas-panel-position ideas-panel-position))
                                       "ideasPanelCollapsed" (boolean ideas-panel-collapsed?)
                                       "habitsPanelCollapsed" (if (some? habits-panel-collapsed?)
                                                                (boolean habits-panel-collapsed?)
-                                                               true)}))))
+                                                               true)
+                                      "theme" (model/normalize-theme theme)}))))
 
 (defn- json-habit->habit [m]
   (model/make-habit
@@ -118,6 +120,7 @@
     :tags (get m "tags")
     :order (get m "order")
     :completed (boolean (get m "completed"))
+    :iceboxed (boolean (get m "iceboxed"))
     :created-at (get m "createdAt")
     :updated-at (get m "updatedAt")}))
 
@@ -181,6 +184,8 @@
                                   (assoc :ideas-panel-collapsed? (boolean (get raw "ideasPanelCollapsed")))
                                   (contains? raw "habitsPanelCollapsed")
                                   (assoc :habits-panel-collapsed? (boolean (get raw "habitsPanelCollapsed")))
+                                  (contains? raw "theme")
+                                  (assoc :theme (model/normalize-theme (get raw "theme")))
                                   (contains? raw "offline")
                                   (assoc :offline? (boolean (get raw "offline")))
                                   (contains? raw "pendingSync")

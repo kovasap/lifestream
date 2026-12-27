@@ -83,6 +83,10 @@ class LifestreamRepository(private val appContext: Context) {
         get() = prefs.getBoolean(KEY_HABITS_PANEL_COLLAPSED, true)
         set(value) = prefs.edit().putBoolean(KEY_HABITS_PANEL_COLLAPSED, value).apply()
 
+    var theme: String
+        get() = normalizeTheme(prefs.getString(KEY_THEME, "air"))
+        set(value) = prefs.edit().putString(KEY_THEME, normalizeTheme(value)).apply()
+
     var lastSyncMillis: Long
         get() = prefs.getLong(KEY_LAST_SYNC_MILLIS, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SYNC_MILLIS, value).apply()
@@ -392,6 +396,9 @@ class LifestreamRepository(private val appContext: Context) {
         loaded.settings["habits_panel_collapsed"]?.first?.let {
             if (!settingsDirty) habitsPanelCollapsed = it.lowercase() in setOf("true", "1", "yes")
         }
+        loaded.settings["theme"]?.first?.let {
+            if (!settingsDirty) theme = normalizeTheme(it)
+        }
         lastSyncMillis = System.currentTimeMillis()
         saveSyncedEntries(loaded.entries)
         saveSyncedIdeas(loaded.ideas)
@@ -465,6 +472,8 @@ class LifestreamRepository(private val appContext: Context) {
             val changed = !SyncMerger.sameEntryListContent(merged, localAtStart)
             if (changed) {
                 saveCachedEntries(merged, markDirty = false, broadcast = broadcastIfChanged)
+            } else {
+                NotificationReceiver.purgeCompletedTaskNotifications(appContext, merged)
             }
             changed
         } else {
@@ -625,6 +634,7 @@ class LifestreamRepository(private val appContext: Context) {
         merged["ideas_panel_position"] = ideasPanelPosition to now
         merged["ideas_panel_collapsed"] = (if (ideasPanelCollapsed) "true" else "false") to now
         merged["habits_panel_collapsed"] = (if (habitsPanelCollapsed) "true" else "false") to now
+        merged["theme"] = theme to now
         val newRc = GoogleSheetsClient.saveSettings(
             accessToken = accessToken,
             spreadsheetId = sid,
@@ -659,7 +669,8 @@ class LifestreamRepository(private val appContext: Context) {
                 }
                 anyChanged
             }
-            // Always refresh both home screen widgets after any completed sync
+            // Always keep notifications & both home screen widgets synced after any completed sync
+            NotificationReceiver.purgeCompletedTaskNotifications(appContext, loadCachedEntries())
             LifestreamWidgetProvider.notifyDataChanged(appContext)
             AspirationalWidgetProvider.notifyDataChanged(appContext)
             changed
@@ -669,11 +680,13 @@ class LifestreamRepository(private val appContext: Context) {
         accessToken: String,
         position: String,
         collapsed: Boolean,
-        habitsCollapsed: Boolean
+        habitsCollapsed: Boolean,
+        themeId: String = theme
     ) = syncMutex.withLock {
         ideasPanelPosition = if (position == "left") "left" else "right"
         ideasPanelCollapsed = collapsed
         habitsPanelCollapsed = habitsCollapsed
+        theme = normalizeTheme(themeId)
         syncSettingsLocked(accessToken)
     }
 
@@ -733,6 +746,7 @@ class LifestreamRepository(private val appContext: Context) {
             put("ideasPanelPosition", ideasPanelPosition)
             put("ideasPanelCollapsed", ideasPanelCollapsed)
             put("habitsPanelCollapsed", habitsPanelCollapsed)
+            put("theme", theme)
             put("offline", isOffline)
             put("pendingSync", hasPendingLocalChanges())
             put("syncStatus", effSyncStatus)
@@ -763,6 +777,13 @@ class LifestreamRepository(private val appContext: Context) {
         private const val KEY_IDEAS_PANEL_POSITION = "ideas_panel_position"
         private const val KEY_IDEAS_PANEL_COLLAPSED = "ideas_panel_collapsed"
         private const val KEY_HABITS_PANEL_COLLAPSED = "habits_panel_collapsed"
+        private const val KEY_THEME = "theme"
+        private val VALID_THEMES = setOf("air", "roots", "ocean", "terminal", "forest")
+
+        fun normalizeTheme(raw: String?): String {
+            val s = raw?.trim()?.lowercase() ?: ""
+            return if (s in VALID_THEMES) s else "air"
+        }
         private const val KEY_LAST_SYNC_MILLIS = "last_sync_millis"
         private const val KEY_ENTRIES_JSON = "entries_json"
         private const val KEY_SYNCED_ENTRIES_JSON = "synced_entries_json"

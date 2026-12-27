@@ -1,5 +1,6 @@
 (ns lifestream.effects
-  (:require [lifestream.android-bridge :as android]
+  (:require [goog.object :as gobj]
+            [lifestream.android-bridge :as android]
             [lifestream.google :as google]
             [lifestream.model :as model]
             [lifestream.storage :as storage]))
@@ -151,10 +152,53 @@
   ([node]
    (when (and node (.-isConnected node))
      (let [target (or (when (fn? (.-closest node))
-                        (.closest node ".entry-row-wrap, .composer-card"))
+                        (.closest node ".entry-row-wrap, .idea-row-wrap, .composer-card"))
                       node)]
        (.scrollIntoView target (clj->js {"block" "center"
                                          "behavior" "smooth"}))))))
+
+(defn- position-idea-panel! [node]
+  (when (and node (.-isConnected node))
+    (let [apply-pos!
+          (fn []
+            (when (and node (.-isConnected node))
+              (let [android? (android/android-mode?)
+                    wide? (>= (.-innerWidth js/window) 1180)
+                    style (.-style node)]
+                (if (and (not android?) wide?)
+                  (when-let [row (.closest node ".idea-row-wrap")]
+                    (let [rect (.getBoundingClientRect row)
+                          vw (.-innerWidth js/window)
+                          vh (.-innerHeight js/window)
+                          panel-h (max 160 (or (.-offsetHeight node) 220))
+                          clamped-top (max 64 (min (- (.-top rect) 6) (- vh panel-h 12)))
+                          side-right? (.contains (.-classList node) "is-side-right")]
+                      (set! (.-top style) (str clamped-top "px"))
+                      (if side-right?
+                        (do
+                          (set! (.-left style) (str (max 8 (.-right rect)) "px"))
+                          (set! (.-right style) "auto"))
+                        (do
+                          (set! (.-right style) (str (max 8 (- vw (.-left rect))) "px"))
+                          (set! (.-left style) "auto")))))
+                  (do
+                    (set! (.-top style) "")
+                    (set! (.-left style) "")
+                    (set! (.-right style) ""))))))]
+      (apply-pos!)
+      (js/requestAnimationFrame (fn [] (apply-pos!)))
+      (when-not (gobj/get node "__lsPosBound")
+        (gobj/set node "__lsPosBound" true)
+        (let [panel (when (fn? (.-closest node)) (.closest node ".ideas-panel"))
+              on-reposition (fn self []
+                              (if (.-isConnected node)
+                                (apply-pos!)
+                                (do
+                                  (when panel (.removeEventListener panel "scroll" self))
+                                  (.removeEventListener js/window "resize" self))))]
+          (when panel
+            (.addEventListener panel "scroll" on-reposition #js {:passive true}))
+          (.addEventListener js/window "resize" on-reposition #js {:passive true}))))))
 
 (defn- focus-end-node! [node]
   (when node
@@ -165,7 +209,9 @@
        (when (.-isConnected node)
          (let [android? (android/android-mode?)
                sx (.-scrollX js/window)
-               sy (.-scrollY js/window)]
+               sy (.-scrollY js/window)
+               ideas-panel (when (fn? (.-closest node)) (.closest node ".ideas-panel"))
+               ideas-sy (when ideas-panel (.-scrollTop ideas-panel))]
            (.focus node (clj->js {"preventScroll" (not android?)}))
            (let [len (if (string? (.-value node)) (.-length (.-value node)) 0)]
              (when (fn? (.-setSelectionRange node))
@@ -174,11 +220,14 @@
                  (catch :default _ nil))))
            (when-not (inline-entry-textarea? node)
              (auto-resize-node! node))
-           ;; Guard against Chrome/Blink scrolling the page when setSelectionRange runs on hover
+           ;; Guard against Chrome/Blink scrolling the page or ideas panel when setSelectionRange runs on hover
            (when (and (not android?)
                       (or (not= sx (.-scrollX js/window))
                           (not= sy (.-scrollY js/window))))
              (.scrollTo js/window sx sy))
+           (when (and (not android?) ideas-panel (number? ideas-sy)
+                      (not= ideas-sy (.-scrollTop ideas-panel)))
+             (set! (.-scrollTop ideas-panel) ideas-sy))
            (when android?
              (scroll-focused-into-view! node)
              ;; Re-center once the Android soft keyboard finishes animating open
@@ -503,12 +552,13 @@
 (defn- run-settings-sync! [state-atom dispatch!]
   (let [{:keys [android-mode? storage-mode access-token token-expires-at offline?
                 spreadsheet-id settings-sheet-title sheet-settings settings-row-count
-                ideas-panel-position ideas-panel-collapsed? habits-panel-collapsed?]} @state-atom]
+                ideas-panel-position ideas-panel-collapsed? habits-panel-collapsed? theme]} @state-atom]
     (cond
       (and android-mode? (android/available?))
       (android/save-settings! {:ideas-panel-position ideas-panel-position
                                :ideas-panel-collapsed? ideas-panel-collapsed?
-                               :habits-panel-collapsed? habits-panel-collapsed?})
+                               :habits-panel-collapsed? habits-panel-collapsed?
+                               :theme (model/normalize-theme theme)})
 
       (and (= storage-mode :google) spreadsheet-id)
       (cond
@@ -797,6 +847,10 @@
       (when-not (:initial-scroll-done? @runtime)
         (swap! runtime assoc :initial-scroll-done? true)
         (scroll-today-into-center! "auto")))
+
+    :effect/position-idea-panel
+    (let [[node] args]
+      (position-idea-panel! node))
 
     :effect/scroll-to-today
     (let [[{:keys [behavior]}] args]

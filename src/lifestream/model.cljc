@@ -43,7 +43,7 @@
       :medium)))
 
 (def ideas-sheet-headers
-  ["text" "size" "tags" "order" "id" "created_at" "updated_at" "completed"])
+  ["text" "size" "tags" "order" "id" "created_at" "updated_at" "completed" "iceboxed"])
 
 (def habits-sheet-headers
   ["trigger" "actions" "order" "id" "created_at" "updated_at" "timing"])
@@ -64,6 +64,32 @@
 
 (def settings-sheet-headers
   ["key" "value" "updated_at"])
+
+(def themes
+  [{:id "air"
+    :label "Air"
+    :swatches ["#fafaf9" "#0284c7" "#059669"]}
+   {:id "roots"
+    :label "Roots"
+    :swatches ["#f5efe6" "#8b5a2b" "#4d7c3f"]}
+   {:id "ocean"
+    :label "Ocean"
+    :swatches ["#eef6fb" "#0284c7" "#0e7490"]}
+   {:id "terminal"
+    :label "Terminal"
+    :swatches ["#1d1808" "#d2bd25" "#8b5990"]}
+   {:id "forest"
+    :label "Forest"
+    :swatches ["#eff5f0" "#2f6f4e" "#84a98c"]}])
+
+(def ^:private valid-theme-ids (set (map :id themes)))
+
+(defn normalize-theme [v]
+  (let [s (cond
+            (keyword? v) (str/lower-case (name v))
+            (string? v) (str/lower-case (str/trim v))
+            :else "")]
+    (if (contains? valid-theme-ids s) s "air")))
 
 (defn normalize-ideas-panel-position [v]
   (let [s (cond
@@ -550,6 +576,23 @@
                     (if (zero? c) (compare t1 t2) c))))
           (mapv first)))))
 
+(def type-filter-options
+  [{:value nil :label "All"}
+   {:value :event :label "Events"}
+   {:value :task :label "Tasks"}
+   {:value :observation :label "Observations"}])
+
+(defn normalize-type-filter [v]
+  (let [kw (cond
+             (keyword? v) v
+             (and (string? v) (not (str/blank? v))) (keyword (str/lower-case (str/trim v)))
+             :else nil)]
+    (when (contains? #{:event :task :observation} kw) kw)))
+
+(defn matches-type-filter? [entry active-type]
+  (or (nil? active-type)
+      (= (:type entry) active-type)))
+
 (defn matches-tag-filter? [entry active-tags]
   (if (empty? active-tags)
     true
@@ -557,9 +600,10 @@
       (every? entry-tags active-tags))))
 
 (defn visible-entries
-  [entries {:keys [hide-completed? editing-id active-tags animating-completed]}]
+  [entries {:keys [hide-completed? editing-id active-tags active-type animating-completed]}]
   (vec (filter (fn [e]
-                 (and (matches-tag-filter? e active-tags)
+                 (and (matches-type-filter? e active-type)
+                      (matches-tag-filter? e active-tags)
                       (or (not hide-completed?)
                           (= (:id e) editing-id)
                           (contains? animating-completed (:id e))
@@ -640,13 +684,15 @@
    within [today - window-before .. today + window-after] (plus `composer-date` if active
    outside that window). Expands recurring tasks and events onto matching days in the window."
   [entries {:keys [today window-before window-after hide-completed? editing-id editing-occ-key
-                   composer-date active-tags animating-completed]}]
+                   composer-date active-tags active-type animating-completed]}]
   (let [wb (or window-before 14)
         wa (or window-after 14)
         start-date (dates/add-days today (- wb))
         end-date (dates/add-days today wa)
         window-dates (dates/date-range start-date end-date)
-        tag-filtered (filter #(matches-tag-filter? % active-tags) entries)
+        tag-filtered (filter #(and (matches-type-filter? % active-type)
+                                   (matches-tag-filter? % active-tags))
+                             entries)
         non-recurring (remove recurring-entry? tag-filtered)
         recurring (vec (filter recurring-entry? tag-filtered))
         vis-non-rec (visible-entries non-recurring {:hide-completed? hide-completed?
@@ -718,7 +764,7 @@
 (defn feed-edge-counts
   "Returns {:earlier-count n :later-count m} counting visible non-recurring entries strictly
    outside [today - window-before .. today + window-after]."
-  [entries {:keys [today window-before window-after hide-completed? editing-id active-tags animating-completed]}]
+  [entries {:keys [today window-before window-after hide-completed? editing-id active-tags active-type animating-completed]}]
   (let [wb (or window-before 14)
         wa (or window-after 14)
         start-date (dates/add-days today (- wb))
@@ -727,6 +773,7 @@
                              {:hide-completed? hide-completed?
                               :editing-id editing-id
                               :active-tags active-tags
+                              :active-type active-type
                               :animating-completed animating-completed})]
     (reduce
      (fn [acc e]
@@ -765,10 +812,12 @@
    - ALL uncompleted non-recurring tasks from any past date (even before the visible window).
    - Uncompleted recurring task occurrences within the past 14 days (capped so multi-year
      recurring series never flood the overdue section or DOM)."
-  [entries {:keys [today active-tags animating-completed]}]
-  (let [tag-filtered (filter #(and (= :task (:type %))
-                                   (matches-tag-filter? % active-tags))
-                             entries)
+  [entries {:keys [today active-tags active-type animating-completed]}]
+  (if (and (some? active-type) (not= active-type :task))
+    []
+    (let [tag-filtered (filter #(and (= :task (:type %))
+                                     (matches-tag-filter? % active-tags))
+                               entries)
         non-rec-overdue
         (->> tag-filtered
              (remove recurring-entry?)
@@ -806,9 +855,9 @@
                  :overdue-source-date d
                  :orig-occurrence-key orig-occ
                  :occurrence-key (str "overdue::" orig-occ)))]
-    (->> (concat non-rec-overdue rec-overdue)
-         (sort-by (fn [t] (into [(:display-date t)] (day-item-sort-key t))))
-         vec)))
+      (->> (concat non-rec-overdue rec-overdue)
+           (sort-by (fn [t] (into [(:display-date t)] (day-item-sort-key t))))
+           vec))))
 
 ;; --- Google Tasks Import (with Recurrence Detection) ---
 
@@ -1647,7 +1696,7 @@
 ;; --- Aspirational Project Ideas (Separate Sheet Tab, Dateless, Manually Ordered, Sized) ---
 
 (defn make-idea
-  [{:keys [id text size tags order completed created-at updated-at]}]
+  [{:keys [id text size tags order completed iceboxed created-at updated-at]}]
   (let [now (or created-at (dates/now-iso))]
     {:id (if (and (string? id) (not (str/blank? id))) id (str "idea-" (new-id)))
      :text (if (string? text) text "")
@@ -1655,6 +1704,7 @@
      :tags (normalize-tags tags)
      :order (parse-order order)
      :completed (boolean completed)
+     :iceboxed (boolean iceboxed)
      :created-at now
      :updated-at (or updated-at now)}))
 
@@ -1708,15 +1758,16 @@
        sorted))))
 
 (defn reorder-idea-direction
-  "Moves aspirational idea `idea-id` :up or :down by one position among peers with the same completed status."
+  "Moves aspirational idea `idea-id` :up or :down by one position among peers in the same section."
   ([ideas idea-id direction] (reorder-idea-direction ideas idea-id direction (dates/now-iso)))
   ([ideas idea-id direction now]
    (let [sorted (sort-ideas ideas)
          target-item (find-idea sorted idea-id)]
      (if-not target-item
        sorted
-       (let [done? (boolean (:completed target-item))
-             peers (vec (filter #(= (boolean (:completed %)) done?) sorted))
+       (let [bucket (fn [item] [(boolean (:completed item)) (boolean (:iceboxed item))])
+             target-bucket (bucket target-item)
+             peers (vec (filter #(= (bucket %) target-bucket) sorted))
              idx (first (keep-indexed (fn [i item] (when (= (:id item) idea-id) i)) peers))
              swap-idx (case direction
                         :up (when (and idx (> idx 0)) (dec idx))
@@ -1775,7 +1826,8 @@
    (str (:id idea))
    (or (:created-at idea) "")
    (or (:updated-at idea) "")
-   (if (:completed idea) "TRUE" "FALSE")])
+   (if (:completed idea) "TRUE" "FALSE")
+   (if (:iceboxed idea) "TRUE" "FALSE")])
 
 (defn ideas->rows
   "Converts aspirational ideas into a 2D vector of strings with the canonical header row first."
@@ -1805,7 +1857,8 @@
            order-str (str/trim (get-col "order"))
            created-str (str/trim (get-col "created_at"))
            updated-str (str/trim (get-col "updated_at"))
-           completed-str (str/trim (get-col "completed"))]
+           completed-str (str/trim (get-col "completed"))
+           iceboxed-str (str/trim (get-col "iceboxed"))]
        (when (not (and (str/blank? id) (str/blank? text-str) (str/blank? size-str)))
          (let [now (dates/now-iso)]
            {:id (if (str/blank? id) (str "idea-row-" row-idx "-" (new-id)) id)
@@ -1814,6 +1867,7 @@
             :tags (normalize-tags tags-str)
             :order (if (str/blank? order-str) (double row-idx) (parse-order order-str))
             :completed (parse-bool completed-str)
+            :iceboxed (parse-bool iceboxed-str)
             :created-at (if (str/blank? created-str) now created-str)
             :updated-at (if (str/blank? updated-str) (if (str/blank? created-str) now created-str) updated-str)}))))))
 
@@ -1959,7 +2013,8 @@
    (normalize-idea-size (:size idea))
    (vec (or (:tags idea) []))
    (double (or (:order idea) 0.0))
-   (boolean (:completed idea))])
+   (boolean (:completed idea))
+   (boolean (:iceboxed idea))])
 
 (defn- idea-same-content? [a b]
   (and (some? a)
@@ -2059,14 +2114,17 @@
   [settings-map]
   (let [pos-entry (get settings-map "ideas_panel_position")
         col-entry (get settings-map "ideas_panel_collapsed")
-        habits-col-entry (get settings-map "habits_panel_collapsed")]
+        habits-col-entry (get settings-map "habits_panel_collapsed")
+        theme-entry (get settings-map "theme")]
     (cond-> {}
       pos-entry
       (assoc :ideas-panel-position (normalize-ideas-panel-position (:value pos-entry)))
       col-entry
       (assoc :ideas-panel-collapsed? (parse-bool (:value col-entry)))
       habits-col-entry
-      (assoc :habits-panel-collapsed? (parse-bool (:value habits-col-entry))))))
+      (assoc :habits-panel-collapsed? (parse-bool (:value habits-col-entry)))
+      theme-entry
+      (assoc :theme (normalize-theme (:value theme-entry))))))
 
 (defn merge-settings
   "Per-key merge of Settings sheet maps {key {:value :updated-at}}."

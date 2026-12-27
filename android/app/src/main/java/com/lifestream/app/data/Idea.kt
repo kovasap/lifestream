@@ -34,7 +34,8 @@ data class Idea(
     val order: Double = 0.0,
     val createdAt: String = Instant.now().toString(),
     val updatedAt: String = createdAt,
-    val completed: Boolean = false
+    val completed: Boolean = false,
+    val iceboxed: Boolean = false
 ) {
     fun toJson(): JSONObject {
         return JSONObject().apply {
@@ -44,6 +45,7 @@ data class Idea(
             put("tags", JSONArray(Entry.normalizeTags(tags)))
             put("order", order)
             put("completed", completed)
+            put("iceboxed", iceboxed)
             put("createdAt", createdAt)
             put("updatedAt", updatedAt)
         }
@@ -59,13 +61,14 @@ data class Idea(
             id,
             createdAt,
             updatedAt,
-            if (completed) "TRUE" else "FALSE"
+            if (completed) "TRUE" else "FALSE",
+            if (iceboxed) "TRUE" else "FALSE"
         )
     }
 
     companion object {
         val SHEET_HEADERS = listOf(
-            "text", "size", "tags", "order", "id", "created_at", "updated_at", "completed"
+            "text", "size", "tags", "order", "id", "created_at", "updated_at", "completed", "iceboxed"
         )
 
         fun fromJson(obj: JSONObject): Idea {
@@ -90,7 +93,8 @@ data class Idea(
                 order = obj.optDouble("order", 0.0).let { if (it.isNaN()) 0.0 else it },
                 createdAt = created,
                 updatedAt = updated,
-                completed = obj.optBoolean("completed", false)
+                completed = obj.optBoolean("completed", false),
+                iceboxed = obj.optBoolean("iceboxed", false)
             )
         }
 
@@ -146,6 +150,7 @@ data class Idea(
             val createdStr = col("created_at").trim()
             val updatedStr = col("updated_at").trim()
             val completedStr = col("completed").trim().lowercase(Locale.US)
+            val iceboxedStr = col("iceboxed").trim().lowercase(Locale.US)
 
             if (id.isEmpty() && textStr.isBlank() && sizeStr.isEmpty()) {
                 return null
@@ -163,7 +168,8 @@ data class Idea(
                 order = orderStr.toDoubleOrNull() ?: rowIdx.toDouble(),
                 createdAt = created,
                 updatedAt = updated,
-                completed = completedStr in setOf("true", "1", "yes", "x", "done")
+                completed = completedStr in setOf("true", "1", "yes", "x", "done"),
+                iceboxed = iceboxedStr in setOf("true", "1", "yes", "x", "icebox")
             )
         }
 

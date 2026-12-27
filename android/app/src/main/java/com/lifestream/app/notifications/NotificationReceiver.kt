@@ -22,6 +22,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 class NotificationReceiver : BroadcastReceiver() {
 
@@ -51,11 +53,13 @@ class NotificationReceiver : BroadcastReceiver() {
                                 // Fall back to cached entries when offline
                             }
                         }
-                        val todayTasks = NotificationPlanner.openTasksForDate(
-                            repo.loadCachedEntries(),
+                        val cachedEntries = repo.loadCachedEntries()
+                        purgeCompletedTaskNotifications(context.applicationContext, cachedEntries)
+                        val alerts = NotificationPlanner.openDailyAndOverdueAlerts(
+                            cachedEntries,
                             LocalDate.now()
                         )
-                        postDailyTaskNotifications(context.applicationContext, todayTasks)
+                        postTaskAlerts(context.applicationContext, alerts)
                         NotificationScheduler.scheduleDailyTasksAlarm(context.applicationContext, repo.getSettings())
                     } finally {
                         pending.finish()
@@ -74,8 +78,7 @@ class NotificationReceiver : BroadcastReceiver() {
         const val EXTRA_TIME_LABEL = "time_label"
         const val EXTRA_LEAD_MINUTES = "lead_minutes"
 
-        private const val GROUP_KEY_TASKS = "com.lifestream.app.GROUP_DAILY_TASKS"
-        private const val SUMMARY_ID_TASKS = 900_000
+        private const val LEGACY_SUMMARY_ID_TASKS = 900_000
 
         fun hasNotificationPermission(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -133,10 +136,30 @@ class NotificationReceiver : BroadcastReceiver() {
             NotificationManagerCompat.from(context).notify(notifId, notification)
         }
 
-        fun postSingleTaskNotification(context: Context, task: Entry) {
+        private fun formatShortDateLabel(isoDate: String): String {
+            return try {
+                LocalDate.parse(isoDate).format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()))
+            } catch (_: Exception) {
+                isoDate
+            }
+        }
+
+        fun postSingleTaskNotification(context: Context, task: Entry, silent: Boolean = false) {
+            val todayIso = LocalDate.now().toString()
+            val occDate = if (!task.isRecurringTask() && task.date.isNotBlank()) task.date else todayIso
+            val overdue = !task.isRecurringTask() && occDate < todayIso
+            postSingleTaskNotification(
+                context = context,
+                alert = ActiveTaskAlert(entry = task, occurrenceDate = occDate, overdue = overdue),
+                silent = silent
+            )
+        }
+
+        fun postSingleTaskNotification(context: Context, alert: ActiveTaskAlert, silent: Boolean = false) {
             if (!hasNotificationPermission(context)) return
+            val task = alert.entry
             val notifId = NotificationPlanner.taskNotificationId(task.id)
-            val occDate = LocalDate.now().toString()
+            val occDate = alert.occurrenceDate
 
             val completeIntent = Intent(context, CompleteTaskReceiver::class.java).apply {
                 action = CompleteTaskReceiver.ACTION_MARK_COMPLETE
@@ -152,7 +175,7 @@ class NotificationReceiver : BroadcastReceiver() {
             )
 
             val rescheduleIntent = Intent(context, RescheduleTaskActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
                 putExtra(RescheduleTaskActivity.EXTRA_ENTRY_ID, task.id)
                 putExtra(RescheduleTaskActivity.EXTRA_ENTRY_TEXT, task.text)
                 putExtra(RescheduleTaskActivity.EXTRA_NOTIFICATION_ID, notifId)
@@ -169,13 +192,23 @@ class NotificationReceiver : BroadcastReceiver() {
                 putString(EXTRA_OCCURRENCE_DATE, occDate)
             }
 
-            val notification = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_TASKS)
+            val subtitle = if (alert.overdue) {
+                "Lifestream task · Overdue (${formatShortDateLabel(occDate)})"
+            } else {
+                "Lifestream task · Today"
+            }
+
+            // Do NOT attach a manual group + group summary here:
+            // On Android, tapping a group summary with autoCancel or canceling the summary
+            // when <= 1 child remains automatically dismisses all remaining child notifications.
+            // Keeping each task notification independent lets the user interact with, complete,
+            // or reschedule one notification without dismissing any others.
+            val builder = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_TASKS)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(task.text.ifBlank { "Task due today" })
-                .setContentText("Lifestream task · Today")
+                .setContentTitle(task.text.ifBlank { if (alert.overdue) "Overdue task" else "Task due today" })
+                .setContentText(subtitle)
                 .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
-                .setGroup(GROUP_KEY_TASKS)
                 .setAutoCancel(true)
                 .addExtras(metaExtras)
                 .setContentIntent(openEntryPendingIntent(context, task.id, notifId + 100_000))
@@ -189,43 +222,62 @@ class NotificationReceiver : BroadcastReceiver() {
                     "Reschedule",
                     reschedulePendingIntent
                 )
-                .build()
 
-            NotificationManagerCompat.from(context).notify(notifId, notification)
+            if (silent) {
+                builder.setSilent(true)
+            }
+
+            NotificationManagerCompat.from(context).notify(notifId, builder.build())
+        }
+
+        fun postTaskAlerts(context: Context, alerts: List<ActiveTaskAlert>) {
+            if (alerts.isEmpty() || !hasNotificationPermission(context)) return
+            alerts.forEachIndexed { idx, alert ->
+                postSingleTaskNotification(context, alert, silent = idx > 0)
+            }
         }
 
         fun postDailyTaskNotifications(context: Context, tasks: List<Entry>) {
             if (tasks.isEmpty() || !hasNotificationPermission(context)) return
-            tasks.forEach { postSingleTaskNotification(context, it) }
-
-            if (tasks.size > 1) {
-                postTaskSummaryNotification(context, tasks.map { it.text.ifBlank { "Task" } }, silent = false)
+            tasks.forEachIndexed { idx, task ->
+                postSingleTaskNotification(context, task, silent = idx > 0)
             }
-        }
-
-        private fun postTaskSummaryNotification(
-            context: Context,
-            taskTitles: List<String>,
-            silent: Boolean
-        ) {
-            if (taskTitles.size <= 1 || !hasNotificationPermission(context)) return
-            val builder = NotificationCompat.Builder(context, NotificationChannels.CHANNEL_TASKS)
-                .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("${taskTitles.size} tasks for today")
-                .setContentText(taskTitles.joinToString(" · "))
-                .setGroup(GROUP_KEY_TASKS)
-                .setGroupSummary(true)
-                .setAutoCancel(true)
-                .setContentIntent(openEntryPendingIntent(context, "", SUMMARY_ID_TASKS))
-            if (silent) {
-                builder.setSilent(true)
-            }
-            NotificationManagerCompat.from(context).notify(SUMMARY_ID_TASKS, builder.build())
         }
 
         /**
-         * Purges any active task notifications whose tasks have been completed (or deleted),
-         * and updates or dismisses the task group summary notification accordingly.
+         * Reconciles active notifications with the latest daily & overdue task state:
+         * - Purges any notifications whose tasks were completed, deleted, or rescheduled into the future.
+         * - Re-posts any daily or overdue task notifications that were previously dismissed
+         *   (updating already-visible notifications silently and alerting at most once for newly posted ones).
+         */
+        fun resendActiveTaskNotifications(context: Context, entries: List<Entry>) {
+            NotificationChannels.ensureCreated(context)
+            purgeCompletedTaskNotifications(context, entries)
+            if (!hasNotificationPermission(context)) return
+
+            val nm = context.getSystemService(NotificationManager::class.java)
+            val activeIds = try {
+                nm?.activeNotifications.orEmpty().map { it.id }.toSet()
+            } catch (_: Exception) {
+                emptySet()
+            }
+
+            val alerts = NotificationPlanner.openDailyAndOverdueAlerts(entries, LocalDate.now())
+            var alertedOnce = false
+            for (alert in alerts) {
+                val notifId = NotificationPlanner.taskNotificationId(alert.entry.id)
+                val alreadyActive = notifId in activeIds
+                val silent = alreadyActive || alertedOnce
+                postSingleTaskNotification(context, alert, silent = silent)
+                if (!alreadyActive) {
+                    alertedOnce = true
+                }
+            }
+        }
+
+        /**
+         * Purges only the active task notifications whose tasks have been completed (or deleted),
+         * leaving all other task and event notifications untouched.
          */
         fun purgeCompletedTaskNotifications(context: Context, entries: List<Entry>) {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -236,9 +288,9 @@ class NotificationReceiver : BroadcastReceiver() {
             }
 
             val activeTaskSbns = activeSbns.filter { NotificationPlanner.isTaskNotificationId(it.id) }
-            val hasSummary = activeSbns.any { it.id == SUMMARY_ID_TASKS }
+            val hasLegacySummary = activeSbns.any { it.id == LEGACY_SUMMARY_ID_TASKS }
             if (activeTaskSbns.isEmpty()) {
-                if (hasSummary) nm.cancel(SUMMARY_ID_TASKS)
+                if (hasLegacySummary) nm.cancel(LEGACY_SUMMARY_ID_TASKS)
                 return
             }
 
@@ -262,24 +314,15 @@ class NotificationReceiver : BroadcastReceiver() {
                 nm.cancel(id)
             }
 
-            if (hasSummary) {
-                val remaining = activeTaskSbns.filterNot { it.id in toPurge }
-                if (remaining.size <= 1) {
-                    nm.cancel(SUMMARY_ID_TASKS)
-                } else {
-                    val remainingTitles = remaining.mapNotNull { sbn ->
-                        sbn.notification?.extras?.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString()
-                            ?.takeIf { it.isNotBlank() }
-                    }
-                    if (remainingTitles.size > 1) {
-                        postTaskSummaryNotification(context, remainingTitles, silent = true)
-                    }
-                }
+            // Only clear any legacy group summary if zero task notifications remain
+            // (canceling a summary while children remain would dismiss those children on Android).
+            if (hasLegacySummary && activeTaskSbns.all { it.id in toPurge }) {
+                nm.cancel(LEGACY_SUMMARY_ID_TASKS)
             }
         }
 
         /**
-         * Cancels a specific task notification and cleans up the group summary if <= 1 remains.
+         * Cancels only the specific task notification without affecting any other notifications.
          */
         fun cancelTaskNotification(context: Context, notificationId: Int) {
             if (notificationId == -1) return
@@ -294,20 +337,13 @@ class NotificationReceiver : BroadcastReceiver() {
             } catch (_: Exception) {
                 return
             }
-            val hasSummary = activeSbns.any { it.id == SUMMARY_ID_TASKS }
-            if (!hasSummary) return
-            val remaining = activeSbns.filter {
-                NotificationPlanner.isTaskNotificationId(it.id) && it.id != notificationId
-            }
-            if (remaining.size <= 1) {
-                nm.cancel(SUMMARY_ID_TASKS)
-            } else {
-                val remainingTitles = remaining.mapNotNull { sbn ->
-                    sbn.notification?.extras?.getCharSequence(NotificationCompat.EXTRA_TITLE)?.toString()
-                        ?.takeIf { it.isNotBlank() }
+            val hasLegacySummary = activeSbns.any { it.id == LEGACY_SUMMARY_ID_TASKS }
+            if (hasLegacySummary) {
+                val remaining = activeSbns.filter {
+                    NotificationPlanner.isTaskNotificationId(it.id) && it.id != notificationId
                 }
-                if (remainingTitles.size > 1) {
-                    postTaskSummaryNotification(context, remainingTitles, silent = true)
+                if (remaining.isEmpty()) {
+                    nm.cancel(LEGACY_SUMMARY_ID_TASKS)
                 }
             }
         }
@@ -332,7 +368,7 @@ class NotificationReceiver : BroadcastReceiver() {
 
             val today = LocalDate.now()
             val todayEvents = NotificationPlanner.eventsForDate(entries, today)
-            val todayTasks = NotificationPlanner.openTasksForDate(entries, today)
+            val taskAlerts = NotificationPlanner.openDailyAndOverdueAlerts(entries, today)
 
             val eventsToSend = if (todayEvents.isNotEmpty() || !includeFallbackSamples) {
                 todayEvents
@@ -348,15 +384,19 @@ class NotificationReceiver : BroadcastReceiver() {
                 )
             }
 
-            val tasksToSend = if (todayTasks.isNotEmpty() || !includeFallbackSamples) {
-                todayTasks
+            val alertsToSend = if (taskAlerts.isNotEmpty() || !includeFallbackSamples) {
+                taskAlerts
             } else {
                 listOf(
-                    Entry(
-                        id = "sample-task-today",
-                        type = com.lifestream.app.data.EntryType.TASK,
-                        date = today.toString(),
-                        text = "Sample daily task — tap Mark Complete"
+                    ActiveTaskAlert(
+                        entry = Entry(
+                            id = "sample-task-today",
+                            type = com.lifestream.app.data.EntryType.TASK,
+                            date = today.toString(),
+                            text = "Sample daily task — tap Mark Complete"
+                        ),
+                        occurrenceDate = today.toString(),
+                        overdue = false
                     )
                 )
             }
@@ -371,8 +411,8 @@ class NotificationReceiver : BroadcastReceiver() {
                 )
             }
 
-            postDailyTaskNotifications(context, tasksToSend)
-            return Pair(eventsToSend.size, tasksToSend.size)
+            postTaskAlerts(context, alertsToSend)
+            return Pair(eventsToSend.size, alertsToSend.size)
         }
     }
 }
