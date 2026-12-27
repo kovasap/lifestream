@@ -3584,7 +3584,7 @@ button, input, textarea {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .btn-move-to-ideas,
@@ -3920,6 +3920,92 @@ button, input, textarea {
   border-color: #6ee7b7;
 }
 
+.btn-idea-icebox {
+  padding: 4px 7px;
+  min-width: 28px;
+  justify-content: center;
+  color: #0369a1;
+}
+
+.btn-idea-icebox.is-in-icebox {
+  background: rgba(2, 132, 199, 0.12);
+}
+
+.icebox-emoji {
+  font-size: 0.92rem;
+  line-height: 1;
+}
+
+.btn-idea-icebox:hover {
+  background: rgba(2, 132, 199, 0.09);
+  color: #075985;
+}
+
+.idea-card.is-iceboxed {
+  opacity: 0.88;
+  border-style: dashed;
+}
+
+.idea-card.is-iceboxed.is-editing {
+  opacity: 1;
+  border-style: solid;
+}
+
+.icebox-ideas-section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-light);
+}
+
+.icebox-ideas-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: #0369a1;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.icebox-ideas-toggle:hover {
+  background: var(--bg-subtle);
+  color: #075985;
+}
+
+.icebox-ideas-label {
+  flex: 1;
+}
+
+.icebox-ideas-count {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(2, 132, 199, 0.1);
+  color: #0369a1;
+}
+
+.icebox-ideas-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.icebox-ideas-empty {
+  margin-top: 6px;
+  padding: 6px 8px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
 .done-ideas-section {
   margin-top: 12px;
   padding-top: 10px;
@@ -4008,6 +4094,11 @@ button, input, textarea {
   color: var(--text-secondary);
 }
 
+.idea-editor-footer .editor-footer-left {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
 @media (prefers-color-scheme: dark) {
   .btn-idea-done {
     color: #6ee7b7;
@@ -4018,6 +4109,22 @@ button, input, textarea {
   .btn-idea-done:hover {
     background: #13382e;
     border-color: #059669;
+  }
+
+  .btn-idea-icebox,
+  .icebox-ideas-toggle {
+    color: #7dd3fc;
+  }
+
+  .btn-idea-icebox:hover,
+  .icebox-ideas-toggle:hover {
+    background: rgba(56, 189, 248, 0.12);
+    color: #bae6fd;
+  }
+
+  .icebox-ideas-count {
+    background: rgba(56, 189, 248, 0.16);
+    color: #7dd3fc;
   }
 }
 
